@@ -1,0 +1,173 @@
+{
+    "npcs": [
+        {
+            "id": "pirate",
+            "name": "Captain Redbeard",
+            "portrait": "assets/portraits/npc_pirate.png",
+            "difficulty": "easy",
+            "personality": "aggressive",
+            "traits": ["lucky_shots", "taunts"],
+            "dialogue": {
+                "intro": "Arrr! Prepare to be sunk, landlubber!",
+                "hit": "Ha! Right on the mark!",
+                "miss": "Blast... the sea must've shifted.",
+                "player_hit": "Ye got lucky, scurvy dog!",
+                "player_miss": "Can't hit the broad side of a galleon!",
+                "sunk": "That ship sleeps with the fishes now!",
+                "player_sunk": "Noooo! Me beautiful vessel!",
+                "victory": "The seas are mine! Better luck next tide!",
+                "defeat": "Impossible! I'll be back for revenge!"
+            }
+        },
+        {
+            "id": "scientist",
+            "name": "Professor Oddwick",
+            "portrait": "assets/portraits/npc_scientist.png",
+            "difficulty": "medium",
+            "personality": "calculating",
+            "traits": ["pattern_hunter", "efficient"],
+            "dialogue": {
+                "intro": "Fascinating! A naval engagement to analyze!",
+                "hit": "As my calculations predicted!",
+                "miss": "Hmm, I'll need to adjust the variables...",
+                "player_hit": "An interesting data point...",
+                "player_miss": "Your aim appears statistically random.",
+                "sunk": "Ship neutralized. Logging results.",
+                "player_sunk": "That was... not in my models.",
+                "victory": "Q.E.D. Science wins again!",
+                "defeat": "Back to the drawing board, I suppose."
+            }
+        },
+        {
+            "id": "alien",
+            "name": "K'thax the Devourer",
+            "portrait": "assets/portraits/npc_alien.png",
+            "difficulty": "hard",
+            "personality": "ruthless",
+            "traits": ["adaptive", "no_mercy"],
+            "dialogue": {
+                "intro": "YOUR VESSELS WILL FEED THE VOID.",
+                "hit": "YOUR HULL BUCKLES BEFORE ME.",
+                "miss": "THE VOID... GROWS IMPATIENT.",
+                "player_hit": "A SCRATCH. NOTHING MORE.",
+                "player_miss": "PITIFUL MORTAL AIM.",
+                "sunk": "CONSUMED BY THE ABYSS.",
+                "player_sunk": "IMPOSSIBLE. MY FLEET IS ETERNAL.",
+                "victory": "ALL SEAS BELONG TO THE VOID NOW.",
+                "defeat": "THIS DIMENSION... HAS TEETH."
+            }
+        },
+        {
+            "id": "teutonic",
+            "name": "Grandmaster Ulric",
+            "portrait": "assets/portraits/npc_teutonic.png",
+            "difficulty": "hard",
+            "personality": "relentless",
+            "traits": ["pattern_hunter", "no_mercy"],
+            "dialogue": {
+                "intro": "The order rides to avenge the cursed gold.",
+                "hit": "Steel finds its mark.",
+                "miss": "A momentary lapse. I shall correct it.",
+                "player_hit": "A scratch on my armor, nothing more.",
+                "player_miss": "Your aim betrays your fear.",
+                "sunk": "Another heretic consigned to the deep.",
+                "player_sunk": "A worthy blow — but the crusade continues.",
+                "victory": "The order claims the hoard. Deus vult.",
+                "defeat": "I... retreat. The sea has chosen its champion."
+            }
+        },
+        {
+            "id": "paladin",
+            "name": "Sir Tristan",
+            "portrait": "assets/portraits/npc_paladin.png",
+            "difficulty": "medium",
+            "personality": "righteous",
+            "traits": ["efficient"],
+            "dialogue": {
+                "intro": "For honor and the reclaimed hoard — in the name of the light!",
+                "hit": "A just strike.",
+                "miss": "Patience. The tide favors the righteous.",
+                "player_hit": "A noble shot.",
+                "player_miss": "Mercy is a virtue — yours or mine?",
+                "sunk": "Consecrated in foam.",
+                "player_sunk": "My charger — lost.",
+                "victory": "The gold returns to consecrated ground.",
+                "defeat": "A worthy victor. I yield my blade."
+            }
+        },
+        {
+            "id": "raider",
+            "name": "Hakim the Swift",
+            "portrait": "assets/portraits/npc_raider.png",
+            "difficulty": "medium",
+            "personality": "cunning",
+            "traits": ["pattern_hunter"],
+            "dialogue": {
+                "intro": "The dunes lied. The riches lie here, in the brine.",
+                "hit": "Swift as the desert wind!",
+                "miss": "A mirage in the waves.",
+                "player_hit": "You strike like a sandstorm.",
+                "player_miss": "The waters confuse you, foreigner.",
+                "sunk": "Another camel's bounty, drowned.",
+                "player_sunk": "My caravan... scattered!",
+                "victory": "The gold rides home with me.",
+                "defeat": "I ride into the sunset. We meet again."
+            }
+        },
+        {
+            "id": "frantic",
+            "name": "The Frantic Horde",
+            "portrait": "assets/portraits/npc_frantic.png",
+            "difficulty": "easy",
+            "personality": "berserker",
+            "traits": ["lucky_shots", "taunts"],
+            "dialogue": {
+                "intro": "THE GOLD! THE GOLD! THE GOLD IS OURS!",
+                "hit": "AHAHA! SPLASH! SPLASH!",
+                "miss": "WHERE? WHERE DID IT GO?",
+                "player_hit": "OW! RUDE!",
+                "player_miss": "HA! AIM WORSE!",
+                "sunk": "ANOTHER ONE SUNK! THE GOLD! THE GOLD!",
+                "player_sunk": "NOOO! MY BOAT! MY GOLD!",
+                "victory": "GOLD! ALL OF IT! MINE! MINE!",
+                "defeat": "...the curse... the curse is lifted..."
+            }
+        },
+        {
+            "id": "default",
+            "name": "First Mate Jenkins",
+            "portrait": "assets/portraits/npc_default.png",
+            "difficulty": "easy",
+            "personality": "balanced",
+            "traits": [],
+            "dialogue": {
+                "intro": "Ready for a friendly match, captain?",
+                "hit": "Got one!",
+                "miss": "Drat, missed.",
+                "player_hit": "Ouch! Good shot.",
+                "player_miss": "Phew, that was close!",
+                "sunk": "She's going down!",
+                "player_sunk": "No! Not that one!",
+                "victory": "Better luck next time, friend!",
+                "defeat": "Well played! You earned that win."
+            }
+        }
+    ],
+    "difficulty_modifiers": {
+        "easy": {
+            "accuracy_bonus": 0,
+            "hunt_mode_chance": 0.3,
+            "smart_targeting": false
+        },
+        "medium": {
+            "accuracy_bonus": 0,
+            "hunt_mode_chance": 0.6,
+            "smart_targeting": true
+        },
+        "hard": {
+            "accuracy_bonus": 0.1,
+            "hunt_mode_chance": 0.9,
+            "smart_targeting": true
+        }
+    }
+}

@@ -1,0 +1,235 @@
+"""Event bus for decoupled system communication.
+
+Any system can emit events, any system can listen. This prevents the
+spaghetti that happens when combat needs to talk to UI needs to talk
+to sound needs to talk to networking. Instead:
+
+    bus = EventBus()
+    bus.on(DamageDealt, update_health_bar)
+    bus.on(DamageDealt, play_hit_sound)
+    bus.on(DamageDealt, broadcast_to_clients)
+    bus.emit(DamageDealt(target=goblin, amount=5))
+
+Each listener fires independently. Adding a new system (sound, particles,
+achievements, networking) means adding listeners — never modifying emitters.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Type
+from collections import defaultdict
+from enum import Enum, auto
+
+
+# ---------------------------------------------------------------------------
+# Base event
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Event:
+    """Base class for all events. Subclass with relevant fields."""
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Event priority — controls listener execution order
+# ---------------------------------------------------------------------------
+
+class Priority(Enum):
+    """Listener priority. Lower value fires first."""
+    FIRST = auto()   # validation, cancellation checks
+    NORMAL = auto()   # standard game logic
+    LATE = auto()     # UI, sound, cosmetic reactions
+    LAST = auto()     # networking, logging, analytics
+
+
+# ---------------------------------------------------------------------------
+# Event bus
+# ---------------------------------------------------------------------------
+
+class EventBus:
+    """Central publish/subscribe hub.
+
+    Supports:
+    - Priority ordering (validators before logic before UI)
+    - Event cancellation (a validator can stop propagation)
+    - One-shot listeners (fire once then auto-remove)
+    - Scoped listener groups (remove all listeners for a system at once)
+    """
+
+    def __init__(self) -> None:
+        # event_type -> list of (priority, callback, one_shot, group)
+        self._listeners: dict[Type[Event], list[_Listener]] = defaultdict(list)
+        self._sorted: dict[Type[Event], bool] = defaultdict(lambda: True)
+
+    def on(
+        self,
+        event_type: Type[Event],
+        callback: Callable[[Event], Any],
+        priority: Priority = Priority.NORMAL,
+        one_shot: bool = False,
+        group: str | None = None,
+    ) -> None:
+        """Register a listener for an event type."""
+        listener = _Listener(priority, callback, one_shot, group)
+        self._listeners[event_type].append(listener)
+        self._sorted[event_type] = False
+
+    def off(
+        self,
+        event_type: Type[Event],
+        callback: Callable[[Event], Any],
+    ) -> None:
+        """Remove a specific listener."""
+        self._listeners[event_type] = [
+            l for l in self._listeners[event_type] if l.callback is not callback
+        ]
+
+    def off_group(self, group: str) -> None:
+        """Remove all listeners in a named group.
+
+        Useful for cleanup: ``bus.off_group("level_3")`` removes everything
+        that was specific to floor 3 when the player descends.
+        """
+        for event_type in self._listeners:
+            self._listeners[event_type] = [
+                l for l in self._listeners[event_type] if l.group != group
+            ]
+
+    def emit(self, event: Event) -> Event:
+        """Fire an event to all registered listeners.
+
+        Returns the event (which listeners may have mutated/cancelled).
+        """
+        event_type = type(event)
+        listeners = self._listeners.get(event_type)
+        if not listeners:
+            return event
+
+        if not self._sorted[event_type]:
+            listeners.sort(key=lambda l: l.priority.value)
+            self._sorted[event_type] = True
+
+        to_remove: list[_Listener] = []
+        for listener in listeners:
+            if getattr(event, "cancelled", False):
+                break
+            listener.callback(event)
+            if listener.one_shot:
+                to_remove.append(listener)
+
+        for listener in to_remove:
+            listeners.remove(listener)
+
+        return event
+
+    def clear(self) -> None:
+        """Remove all listeners. Used between levels or in tests."""
+        self._listeners.clear()
+        self._sorted.clear()
+
+
+# ---------------------------------------------------------------------------
+# Internal
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _Listener:
+    priority: Priority
+    callback: Callable[[Event], Any]
+    one_shot: bool
+    group: str | None
+
+
+# ---------------------------------------------------------------------------
+# Common event types — game systems will define more alongside their logic
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Cancelled(Event):
+    """Mixin-style: add ``cancelled: bool = False`` to any event that
+    validators should be able to block."""
+    cancelled: bool = False
+
+
+@dataclass
+class EntityMoved(Event):
+    entity_id: int = 0
+    old_x: int = 0
+    old_y: int = 0
+    new_x: int = 0
+    new_y: int = 0
+
+
+@dataclass
+class EntitySpawned(Event):
+    entity_id: int = 0
+    x: int = 0
+    y: int = 0
+
+
+@dataclass
+class EntityRemoved(Event):
+    entity_id: int = 0
+
+
+@dataclass
+class TurnAdvanced(Event):
+    turn_number: int = 0
+
+
+@dataclass
+class MapGenerated(Event):
+    width: int = 0
+    height: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Battleships events
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ShipPlaced(Event):
+    entity_id: int = 0
+    ship_id: str = ""
+    x: int = 0
+    y: int = 0
+    horizontal: bool = True
+
+
+@dataclass
+class ShotFired(Event):
+    shooter_id: int = 0
+    target_id: int = 0
+    x: int = 0
+    y: int = 0
+    hit: bool = False
+    sunk_ship: str = ""  # ship name if sunk, empty otherwise
+
+
+@dataclass
+class AllShipsPlaced(Event):
+    """Fired when all players have finished placing ships."""
+    pass
+
+
+@dataclass
+class ChestRevealed(Event):
+    """A hidden chest was found when a shot missed on that tile."""
+    shooter_id: int = 0
+    x: int = 0
+    y: int = 0
+
+
+@dataclass
+class PowerupUsed(Event):
+    """A player used a powerup — all players are notified (but not the details)."""
+    user_id: int = 0
+    powerup_name: str = ""
+
+
+@dataclass
+class BattleOver(Event):
+    winner_id: int = 0
+    loser_id: int = 0

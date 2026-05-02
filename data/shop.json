@@ -1,0 +1,52 @@
+{
+    "shop": {
+        "slots": 3,
+        "reroll_cost": 5,
+        "reroll_currency": "dice",
+        "items_per_slot": 1,
+        "pool": [
+            {"item_id": "napalm", "type": "weapon", "weight": 15},
+            {"item_id": "sniper", "type": "weapon", "weight": 5},
+            {"item_id": "trebuchet", "type": "weapon", "weight": 12},
+            {"item_id": "catapult_volley", "type": "weapon", "weight": 18},
+            {"item_id": "siege_roller", "type": "weapon", "weight": 6},
+            {"item_id": "war_wolf", "type": "weapon", "weight": 10},
+            {"item_id": "shield_weak", "type": "powerup", "weight": 25},
+            {"item_id": "shield_medium", "type": "powerup", "weight": 15},
+            {"item_id": "shield_strong", "type": "powerup", "weight": 8},
+            {"item_id": "paladin_blessing", "type": "powerup", "weight": 10},
+            {"item_id": "move_ship_fwd", "type": "powerup", "weight": 20},
+            {"item_id": "move_ship_back", "type": "powerup", "weight": 12},
+            {"item_id": "villager_repair", "type": "powerup", "weight": 18},
+            {"item_id": "outpost_scout", "type": "powerup", "weight": 12}
+        ],
+        "price_overrides": {
+            "napalm": 40,
+            "sniper": 80,
+            "trebuchet": 55,
+            "catapult_volley": 30,
+            "siege_roller": 90,
+            "war_wolf": 45,
+            "shield_weak": 10,
+            "shield_medium": 25,
+            "shield_strong": 50,
+            "paladin_blessing": 40,
+            "move_ship_fwd": 20,
+            "move_ship_back": 15,
+            "villager_repair": 25,
+            "outpost_scout": 45
+        }
+    },
+    "currencies": {
+        "gold": {
+            "name": "Aztec Gold",
+            "icon": "assets/items/currency_gold.png",
+            "description": "Plundered doubloons. The currency of the seas."
+        },
+        "dice": {
+            "name": "Liar's Dice",
+            "icon": "assets/items/currency_dice.png",
+            "description": "Lucky dice. Spend to reroll the shop."
+        }
+    }
+}

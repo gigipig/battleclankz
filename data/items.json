@@ -1,0 +1,209 @@
+{
+    "weapons": [
+        {
+            "id": "standard_shot",
+            "name": "Standard Shot",
+            "description": "Basic shot. Hits one tile.",
+            "rarity": "common",
+            "uses": -1,
+            "effect": "single_shot"
+        },
+        {
+            "id": "scatter_shot",
+            "name": "Scatter Shot",
+            "description": "Hits target tile plus 1-2 random adjacent tiles.",
+            "rarity": "uncommon",
+            "uses": 2,
+            "effect": "scatter"
+        },
+        {
+            "id": "napalm",
+            "name": "Napalm",
+            "description": "1 damage with 45% chance to spread to an adjacent tile.",
+            "rarity": "rare",
+            "uses": 1,
+            "effect": "napalm"
+        },
+        {
+            "id": "depth_charge",
+            "name": "Depth Charge",
+            "description": "3x3 blast radius around target tile.",
+            "rarity": "epic",
+            "uses": 1,
+            "effect": "blast_3x3"
+        },
+        {
+            "id": "broadside",
+            "name": "Broadside",
+            "description": "Fires across an entire row.",
+            "rarity": "epic",
+            "uses": 1,
+            "effect": "clear_row"
+        },
+        {
+            "id": "torpedo_salvo",
+            "name": "Torpedo Salvo",
+            "description": "Fires down an entire column.",
+            "rarity": "epic",
+            "uses": 1,
+            "effect": "clear_col"
+        },
+        {
+            "id": "sniper",
+            "name": "Turbo Missile",
+            "description": "On hit, annihilates the entire ship.",
+            "rarity": "epic",
+            "uses": 1,
+            "effect": "sniper"
+        },
+        {
+            "id": "carpet_bomb",
+            "name": "Carpet Bomb",
+            "description": "5x1 horizontal strike across 5 tiles.",
+            "rarity": "rare",
+            "uses": 1,
+            "effect": "carpet_bomb"
+        },
+        {
+            "id": "sonar_ping",
+            "name": "Sonar Ping",
+            "description": "Reveals whether any ship occupies a 3x3 area. No damage.",
+            "rarity": "uncommon",
+            "uses": 2,
+            "effect": "sonar"
+        },
+        {
+            "id": "hellfire",
+            "name": "Hellfire Barrage",
+            "description": "5x5 blast. Obliterates a huge area.",
+            "rarity": "legendary",
+            "uses": 1,
+            "effect": "blast_5x5"
+        },
+        {
+            "id": "trebuchet",
+            "name": "Trebuchet",
+            "description": "Lobs a massive stone. 3x3 siege blast on target.",
+            "rarity": "rare",
+            "uses": 1,
+            "effect": "blast_3x3"
+        },
+        {
+            "id": "catapult_volley",
+            "name": "Catapult Volley",
+            "description": "Hurls flaming debris — target plus 1-2 adjacent splashes.",
+            "rarity": "uncommon",
+            "uses": 2,
+            "effect": "scatter"
+        },
+        {
+            "id": "siege_roller",
+            "name": "Siege Roller",
+            "description": "Unstoppable armored roller. Crushes an entire row.",
+            "rarity": "epic",
+            "uses": 1,
+            "effect": "clear_row"
+        },
+        {
+            "id": "war_wolf",
+            "name": "War Wolf",
+            "description": "Feral strike: 1 damage, 45% chance to savage an adjacent tile.",
+            "rarity": "rare",
+            "uses": 1,
+            "effect": "napalm"
+        }
+    ],
+    "powerups": [
+        {
+            "id": "move_ship_fwd",
+            "name": "Full Steam Ahead",
+            "description": "Move one of your ships forward 2 tiles.",
+            "rarity": "uncommon",
+            "uses": 1,
+            "effect": "move_ship",
+            "direction": 1
+        },
+        {
+            "id": "move_ship_back",
+            "name": "Reverse Engines",
+            "description": "Move one of your ships backward 2 tiles.",
+            "rarity": "uncommon",
+            "uses": 1,
+            "effect": "move_ship",
+            "direction": -1
+        },
+        {
+            "id": "shield_weak",
+            "name": "Rusty Plating",
+            "description": "Absorbs 1 hit on a ship.",
+            "rarity": "common",
+            "uses": 1,
+            "effect": "shield",
+            "strength": 1
+        },
+        {
+            "id": "shield_medium",
+            "name": "Iron Hull",
+            "description": "Absorbs 2 hits on a ship.",
+            "rarity": "uncommon",
+            "uses": 1,
+            "effect": "shield",
+            "strength": 2
+        },
+        {
+            "id": "shield_strong",
+            "name": "Cursed Barrier",
+            "description": "Absorbs 3 hits on a ship.",
+            "rarity": "rare",
+            "uses": 1,
+            "effect": "shield",
+            "strength": 3
+        },
+        {
+            "id": "paladin_blessing",
+            "name": "Paladin's Blessing",
+            "description": "Holy ward. Absorbs 2 hits on a ship.",
+            "rarity": "rare",
+            "uses": 1,
+            "effect": "shield",
+            "strength": 2
+        },
+        {
+            "id": "villager_repair",
+            "name": "Villager Crew",
+            "description": "Dispatches a crew to patch one damaged hull segment on your fleet.",
+            "rarity": "uncommon",
+            "uses": 1,
+            "effect": "repair"
+        },
+        {
+            "id": "outpost_scout",
+            "name": "Scouting Outpost",
+            "description": "Deploys an outpost that scans a 5x5 enemy area. Reports ship segments nearby.",
+            "rarity": "rare",
+            "uses": 1,
+            "effect": "scout"
+        }
+    ],
+    "rarity_colors": {
+        "common": [200, 200, 200],
+        "uncommon": [30, 200, 30],
+        "rare": [50, 120, 255],
+        "epic": [180, 70, 255],
+        "legendary": [255, 165, 0]
+    },
+    "rarity_weights": {
+        "common": 40,
+        "uncommon": 30,
+        "rare": 20,
+        "epic": 8,
+        "legendary": 2
+    },
+    "shop_prices": {
+        "common": 10,
+        "uncommon": 25,
+        "rare": 50,
+        "epic": 100,
+        "legendary": 200
+    }
+}

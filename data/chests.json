@@ -1,0 +1,36 @@
+{
+    "chests": {
+        "spawn_chance": 0.08,
+        "max_per_board": 3,
+        "min_distance_from_ship": 2,
+        "loot_tables": {
+            "common_chest": {
+                "weight": 60,
+                "drops": [
+                    {"type": "gold", "amount_min": 5, "amount_max": 15, "weight": 40},
+                    {"type": "dice", "amount_min": 1, "amount_max": 2, "weight": 20},
+                    {"type": "item", "rarity_max": "uncommon", "weight": 30},
+                    {"type": "empty", "weight": 10}
+                ]
+            },
+            "rare_chest": {
+                "weight": 30,
+                "drops": [
+                    {"type": "gold", "amount_min": 15, "amount_max": 40, "weight": 30},
+                    {"type": "dice", "amount_min": 2, "amount_max": 4, "weight": 15},
+                    {"type": "item", "rarity_max": "rare", "weight": 45},
+                    {"type": "empty", "weight": 10}
+                ]
+            },
+            "legendary_chest": {
+                "weight": 10,
+                "drops": [
+                    {"type": "gold", "amount_min": 40, "amount_max": 100, "weight": 20},
+                    {"type": "dice", "amount_min": 3, "amount_max": 6, "weight": 15},
+                    {"type": "item", "rarity_max": "legendary", "weight": 60},
+                    {"type": "empty", "weight": 5}
+                ]
+            }
+        }
+    }
+}
