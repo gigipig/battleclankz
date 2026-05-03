@@ -273,15 +273,21 @@ Direction set: the game is heading toward an open-ocean lobby with N players + N
 3. ~~MP items + audio + shop.~~ ✅ Wire protocol KIND_ACTION/KIND_RESULT, `mp_battle.py` runs on Engine, inventory selection + powerups + shop all work.
 4. ~~Server/Client/Transport scaffolding.~~ ✅ `engine/server.py` (authoritative), `engine/client.py` (thin view), `engine/transport.py` (LocalConnection in-process, TCPConnection wrapping Peer), `engine/replay.py` (event → view-world mutation). End-to-end smoke test passes for both transports. `main.py` and `mp_battle.py` untouched — both still work on the old symmetric model.
 
-**Next — migration sequence:**
+**Next — migration sequence (full audit + checklists in `mp_migration.md`):**
 
-5. **Migrate MP onto Server/Client.** Replace the symmetric peer model: host instantiates a Server + a local Client (in-process via `make_local_pair`); the joiner instantiates a Client wrapping a `TCPConnection`. Eliminates the mirror-suppression hack, the per-side action-routing logic, and the parallel "apply + replay" code paths. The wire format changes (single source of truth: server emits events, no client-side `apply`). Bumps PROTOCOL_VERSION to 3.
+5. **Schema additions** (no behavior change). Add `length: int = 0` to `ShotFired` so per-ship-length gold works post-migration; add `PhaseChanged` event for cross-mode music + state coordination; ensure `result.data["shielded"]` is always populated by `ShootAction`.
 
-6. **Extract `engine/handlers.py`.** Lift `on_shot`/`on_chest`/`on_battle_over`/`on_misses_cleared` out of `main.py` and `mp_battle.py` into one module. Both modes subscribe their `view.bus` to the same factory functions (`make_on_shot(ctx)`, etc.). After 5 lands, the handler context is uniform — the same `HandlerContext` works in both modes. Watch out: solo's `npc_say` is a callback the context optionally wraps; clean-sink flavor lines work universally via `event.shooter_id != ctx.local_id`.
+6. **Extract `engine/handlers.py`** BEFORE migration. Lift `on_shot`/`on_chest`/`on_battle_over`/`on_misses_cleared` into shared factories taking a `HandlerContext`. Solo + current MP both adopt them; the migration in step 7 then doesn't have to rewrite handler logic. Watch out: solo's `npc_say` is a callback the context optionally wraps; clean-sink flavor lines work universally via `event.shooter_id != ctx.local_id`.
 
-7. **Migrate solo onto Server/Client.** `main.py` instantiates an in-process Server with two local Clients — one for the human, one for an AI driver that consumes opponent perception and emits actions on the NPC's behalf. Removes `main.py`'s direct `action.execute` calls; everything routes through `client.send_action`. The solo loop becomes ~30% shorter; AI parity with MP is automatic.
+7. **Migrate MP to Server/Client.** Host runs Server with two Clients (one local, one TCP). Drop `KIND_RESULT` for `engine/server.py`'s `KIND_ACK` + `KIND_EVENT`. PROTOCOL_VERSION → 3. Eliminates the mirror-suppression hack and `_replay_remote_event` closure; `engine/replay.py` does the job.
 
-8. **Lobby + sea map.** Headless server hosting many players. New components for `SeaPosition`, `Course`, `Heading`. Encounter detection: when two players' positions overlap, server spawns a battle session (sub-engine with its own World seeded from both players' fleets). Battle ends → results applied back to lobby state. Per-player persistence (gold, inventory survive between encounters).
+8. **Close UI gaps in MP** (post-migration): coord-buffer typing (`B7` + Enter), END TURN button, X discard, P auto-powerup, right-click discard, shop-music transition. Pure UI wiring — no architecture.
+
+9. **Add REWARDS phase to MP.** Server tracks per-player phase via `SignalAdvancedAction` + emits `PhaseChanged` events. Reward picker between battle and shop. Read `victory.dice_base` from `data/rewards.json` instead of MP's flat `+1`. Defeat path → `PhaseChanged(phase="match_over")`.
+
+10. **Migrate solo onto Server/Client.** `main.py` instantiates an in-process Server with two local Clients — one for the human, one for an AI driver that consumes opponent perception and emits actions on the NPC's behalf. Removes `main.py`'s direct `action.execute` calls. Worth doing once lobby work needs unified player handling; not urgent before then.
+
+11. **Lobby + sea map.** Headless server hosting many players. New components for `SeaPosition`, `Course`, `Heading`. Encounter detection: when two players' positions overlap, server spawns a battle session (sub-engine with its own World seeded from both players' fleets). Battle ends → results applied back to lobby state. Per-player persistence (gold, inventory survive between encounters).
 
 **Deferred — skip unless concrete need arises:**
 
