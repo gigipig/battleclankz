@@ -6,6 +6,8 @@ Run: python main.py
 from __future__ import annotations
 
 import random
+from dataclasses import dataclass, field
+
 import pygame
 
 from engine.ecs import World
@@ -13,7 +15,12 @@ from engine.events import EventBus, ShotFired, BattleOver, ChestRevealed
 from engine.game_state import StateStack, State
 from engine.grid import BattleGrid, TileState, load_ship_templates
 from engine.battle_renderer import BattleRenderer
-from engine.actions import PlaceShipAction, ShootAction, ActionResult
+from engine.actions import (
+    PlaceShipAction, ShootAction, ActionResult,
+    ShieldAction, ShieldAllAction, RepairAction, MoveShipAction, RevealShipAction,
+    BuyAction, SellAction, RerollShopAction, EndTurnAction, PlaceChestAction,
+    UseWeaponAction,
+)
 from engine.ai import AIState, ai_pick_shot, ai_update_after_shot
 from engine.items import (
     load_item_catalog, Inventory, Currency, Item, INVENTORY_SIZE,
@@ -31,6 +38,16 @@ from entities.components import Player, Fleet, Name, IsNPC
 
 GOLD_PER_SINK = {2: 10, 3: 20, 4: 30, 5: 50}  # ship length -> gold reward
 NPC_TURN_DELAY_MS = 600  # milliseconds to pause before NPC shoots
+
+# Powerup effects whose target tile is on the ENEMY grid, not own grid.
+ENEMY_TARGETED_POWERUPS = {"reveal_ship"}
+
+
+def _powerup_target_hint(item) -> str:
+    """One-line message on what to click to apply a powerup."""
+    if item.effect in ENEMY_TARGETED_POWERUPS:
+        return f"{item.name} — click an ENEMY tile to apply"
+    return f"{item.name} — click your fleet to apply"
 
 
 # ---------------------------------------------------------------------------
@@ -120,380 +137,56 @@ def setup() -> tuple[World, EventBus, BattleRenderer, StateStack, int, int]:
     return world, bus, renderer, states, player_id, npc_id
 
 
-def start_battle(world: World, npc_id: int, player_id: int) -> None:
+def start_battle(world: World, bus: EventBus, npc_id: int, player_id: int) -> None:
     """Called when placement ends — spawn chests on both grids so each side
-    has loot the other can uncover."""
-    npc_fleet = world.get_component(npc_id, Fleet)
-    npc_fleet.grid.spawn_chests()
-    player_fleet = world.get_component(player_id, Fleet)
-    player_fleet.grid.spawn_chests()
+    has loot the other can uncover. Routed through PlaceChestAction so the
+    network/AI sees the same envelope when MP shops + chests land."""
+    PlaceChestAction(entity_id=npc_id).execute(world, bus)
+    PlaceChestAction(entity_id=player_id).execute(world, bus)
 
 
-# ---------------------------------------------------------------------------
-# Weapon effects
-# ---------------------------------------------------------------------------
+def _fresh_streak(player_id: int, npc_id: int) -> dict:
+    """Per-player clean-sink streak tracker."""
+    return {
+        player_id: {"miss_since_sink": 0, "mult": 1.0},
+        npc_id:    {"miss_since_sink": 0, "mult": 1.0},
+    }
 
-def _fire_at_tile(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int, y: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> tuple[bool, str | None, bool]:
-    """Fire a single shot at (x,y). Updates both grids and emits ShotFired
-    (and ChestRevealed if applicable) so listeners — gold, streaks, effects —
-    fire for area-weapon collateral the same way they do for direct shots.
 
-    Returns (hit, sunk_name, chest_found).
+def _fresh_stats() -> dict:
+    return {"shots": 0, "hits": 0, "sunk": 0}
+
+
+@dataclass
+class BattleReset:
+    """Per-battle state bundle returned by ``_reset_battle_state``.
+
+    Keeps the reset paths from the defeat-restart and SHOP→PLACEMENT
+    transitions in lockstep — adding a new per-battle field means adding
+    it once here, not twice in main().
     """
-    if not target_grid.in_bounds(x, y):
-        return False, None, False
-    if shooter_grid.tracking[y][x] != TileState.UNKNOWN:
-        return False, None, False  # already shot
-    result, sunk, chest_found = target_grid.receive_shot(x, y)
-    if result == TileState.UNKNOWN or result == TileState.SHIELDED:
-        return False, None, False
-    shooter_grid.tracking[y][x] = result
-    is_hit = result == TileState.HIT
-    sunk_name = sunk.name if sunk else ""
-    bus.emit(ShotFired(
-        shooter_id=shooter_id,
-        target_id=target_id,
-        x=x, y=y,
-        hit=is_hit,
-        sunk_ship=sunk_name,
-    ))
-    if chest_found:
-        bus.emit(ChestRevealed(
-            shooter_id=shooter_id,
-            x=x, y=y,
-        ))
-    return is_hit, sunk_name or None, chest_found
+    is_player_turn: bool = True
+    ai_state: AIState | None = None
+    battle_over: bool = False
+    player_won: bool = False
+    selected_weapon: Item | None = None
+    npc_turn_timer: int = 0
+    coord_buffer: str = ""
+    reward_gold: int = 0
+    stats: dict = field(default_factory=_fresh_stats)
+    streak: dict = field(default_factory=dict)
 
 
-def apply_napalm_spread(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int, y: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """Apply napalm spread: 45% chance to hit an adjacent tile. Returns messages."""
-    messages = []
-    if random.random() < 0.45:
-        adjacents = []
-        for dx, dy in [(0, -1), (0, 1), (-1, 0), (1, 0)]:
-            nx, ny = x + dx, y + dy
-            if target_grid.in_bounds(nx, ny):
-                if shooter_grid.tracking[ny][nx] == TileState.UNKNOWN:
-                    adjacents.append((nx, ny))
-        if adjacents:
-            sx, sy = random.choice(adjacents)
-            hit, sunk_name, _ = _fire_at_tile(
-                target_grid, shooter_grid, sx, sy, bus, shooter_id, target_id,
-            )
-            coord = f"{chr(65 + sx)}{sy + 1}"
-            if hit:
-                messages.append(f"Napalm spreads to {coord} — HIT!")
-                if sunk_name:
-                    messages.append(f"{sunk_name} SUNK by napalm!")
-            else:
-                messages.append(f"Napalm spreads to {coord} — miss")
-    return messages
-
-
-def apply_sniper_effect(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int, y: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """If the sniper shot hit, destroy the entire ship."""
-    messages = []
-    ship = target_grid.get_ship_at(x, y)
-    if ship and not ship.is_sunk(target_grid):
-        for sx, sy in ship.segments:
-            if target_grid.own[sy][sx] == TileState.SHIP:
-                _fire_at_tile(
-                    target_grid, shooter_grid, sx, sy,
-                    bus, shooter_id, target_id,
-                )
-        messages.append(f"Turbo Missile obliterates {ship.name}!")
-    return messages
-
-
-def apply_area_effect(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    tiles: list[tuple[int, int]],
-    weapon_name: str,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """Fire at multiple tiles. Returns messages."""
-    messages = []
-    hits = 0
-    sunk_names = []
-    for tx, ty in tiles:
-        hit, sunk_name, _ = _fire_at_tile(
-            target_grid, shooter_grid, tx, ty,
-            bus, shooter_id, target_id,
-        )
-        if hit:
-            hits += 1
-        if sunk_name:
-            sunk_names.append(sunk_name)
-    if hits:
-        messages.append(f"{weapon_name}: {hits} hit(s)!")
-    else:
-        messages.append(f"{weapon_name}: all miss!")
-    for name in sunk_names:
-        messages.append(f"{name} SUNK!")
-    return messages
-
-
-def apply_scatter(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int, y: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """Hit target + 1-2 random adjacent unknown tiles."""
-    extra_count = random.randint(1, 2)
-    adjacents = []
-    for dx, dy in [(0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)]:
-        nx, ny = x + dx, y + dy
-        if target_grid.in_bounds(nx, ny) and shooter_grid.tracking[ny][nx] == TileState.UNKNOWN:
-            adjacents.append((nx, ny))
-    random.shuffle(adjacents)
-    tiles = adjacents[:extra_count]
-    return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Scatter Shot",
-        bus, shooter_id, target_id,
+def _reset_battle_state(player_id: int, npc_id: int, difficulty: str) -> BattleReset:
+    return BattleReset(
+        ai_state=AIState(difficulty=difficulty),
+        streak=_fresh_streak(player_id, npc_id),
     )
 
 
-def apply_blast(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int, y: int,
-    radius: int,
-    weapon_name: str,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """Blast in a radius x radius area centered on (x, y)."""
-    half = radius // 2
-    tiles = []
-    for dy in range(-half, half + 1):
-        for dx in range(-half, half + 1):
-            if dx == 0 and dy == 0:
-                continue  # center already hit by the shot action
-            tiles.append((x + dx, y + dy))
-    return apply_area_effect(
-        target_grid, shooter_grid, tiles, weapon_name,
-        bus, shooter_id, target_id,
-    )
-
-
-def apply_clear_row(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    y: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """Fire across every tile in a row."""
-    tiles = [(c, y) for c in range(target_grid.size)]
-    return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Broadside",
-        bus, shooter_id, target_id,
-    )
-
-
-def apply_clear_col(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """Fire down every tile in a column."""
-    tiles = [(x, r) for r in range(target_grid.size)]
-    return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Torpedo Salvo",
-        bus, shooter_id, target_id,
-    )
-
-
-def apply_carpet_bomb(
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int, y: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """5x1 horizontal strike centered on (x, y)."""
-    tiles = [(x + dx, y) for dx in range(-2, 3) if dx != 0]
-    return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Carpet Bomb",
-        bus, shooter_id, target_id,
-    )
-
-
-def apply_shield_to_ship(
-    own_grid: BattleGrid,
-    x: int, y: int,
-    strength: int,
-) -> tuple[bool, str]:
-    """Apply shield charges to the ship at (x, y) on the player's own grid."""
-    ship = own_grid.get_ship_at(x, y)
-    if ship is None:
-        return False, "No ship at that tile."
-    if ship.is_sunk(own_grid):
-        return False, f"{ship.name} is already sunk."
-    ship.shield += strength
-    return True, f"Shield applied to {ship.name} (+{strength})"
-
-
-def apply_move_ship(
-    own_grid: BattleGrid,
-    x: int, y: int,
-    direction: int,
-) -> tuple[bool, str]:
-    """Move the ship at (x, y) forward (1) or backward (-1) by 2 tiles.
-
-    Forward = bow direction. The ship must not overlap another ship or
-    leave the grid; hit/miss tiles under the old position are cleared.
-    """
-    ship = own_grid.get_ship_at(x, y)
-    if ship is None:
-        return False, "No ship at that tile."
-    if ship.is_sunk(own_grid):
-        return False, f"{ship.name} is already sunk."
-    if any(own_grid.own[sy][sx] == TileState.HIT for sx, sy in ship.segments):
-        return False, f"{ship.name} is damaged — cannot move."
-
-    dx = direction * (1 if ship.horizontal else 0) * 2
-    dy = direction * (0 if ship.horizontal else 1) * 2
-    old_segments = list(ship.segments)
-    new_segments = [(sx + dx, sy + dy) for sx, sy in old_segments]
-    # Bounds
-    for sx, sy in new_segments:
-        if not own_grid.in_bounds(sx, sy):
-            return False, "Not enough room to move."
-    # No collision with other ships
-    old_set = set(old_segments)
-    for sx, sy in new_segments:
-        if (sx, sy) in old_set:
-            continue
-        tile = own_grid.own[sy][sx]
-        if tile == TileState.SHIP:
-            return False, "Blocked by another ship."
-
-    # Move by updating the ship's anchor; segments is derived
-    for sx, sy in old_segments:
-        own_grid.own[sy][sx] = TileState.WATER
-    ship.x += dx
-    ship.y += dy
-    for sx, sy in ship.segments:
-        own_grid.own[sy][sx] = TileState.SHIP
-    return True, f"{ship.name} moved."
-
-
-def apply_sonar(
-    target_grid: BattleGrid,
-    x: int, y: int,
-) -> list[str]:
-    """Reveal whether ships exist in a 3x3 area. No damage."""
-    found = 0
-    for dy in range(-1, 2):
-        for dx in range(-1, 2):
-            nx, ny = x + dx, y + dy
-            if target_grid.in_bounds(nx, ny):
-                tile = target_grid.own[ny][nx]
-                if tile == TileState.SHIP:
-                    found += 1
-    if found:
-        return [f"Sonar: {found} ship segment(s) detected nearby!"]
-    else:
-        return ["Sonar: area clear — no ships detected."]
-
-
-def apply_scout(
-    target_grid: BattleGrid,
-    x: int, y: int,
-) -> list[str]:
-    """Scouting Outpost: wider 5x5 scan. Reports segments found."""
-    found = 0
-    for dy in range(-2, 3):
-        for dx in range(-2, 3):
-            nx, ny = x + dx, y + dy
-            if target_grid.in_bounds(nx, ny):
-                if target_grid.own[ny][nx] == TileState.SHIP:
-                    found += 1
-    if found:
-        return [f"Outpost: {found} enemy segment(s) within 5x5 perimeter!"]
-    return ["Outpost: no enemy segments in sight."]
-
-
-def apply_repair(own_grid: BattleGrid, x: int, y: int) -> tuple[bool, str]:
-    """Villager Crew: restore one hit segment on the ship at (x, y)."""
-    ship = own_grid.get_ship_at(x, y)
-    if ship is None:
-        return False, "No ship at that tile."
-    if ship.is_sunk(own_grid):
-        return False, f"{ship.name} is already lost."
-    for sx, sy in ship.segments:
-        if own_grid.own[sy][sx] == TileState.HIT:
-            own_grid.own[sy][sx] = TileState.SHIP
-            return True, f"Crew patched {ship.name} at ({sx},{sy})."
-    return False, f"{ship.name} has no damage to repair."
-
-
-def _apply_weapon(
-    effect: str,
-    is_hit: bool,
-    target_grid: BattleGrid,
-    shooter_grid: BattleGrid,
-    x: int, y: int,
-    bus: EventBus,
-    shooter_id: int,
-    target_id: int,
-) -> list[str]:
-    """Dispatch weapon effect. Returns messages."""
-    if effect == "napalm" and is_hit:
-        return apply_napalm_spread(target_grid, shooter_grid, x, y, bus, shooter_id, target_id)
-    elif effect == "sniper" and is_hit:
-        return apply_sniper_effect(target_grid, shooter_grid, x, y, bus, shooter_id, target_id)
-    elif effect == "scatter":
-        return apply_scatter(target_grid, shooter_grid, x, y, bus, shooter_id, target_id)
-    elif effect == "blast_3x3":
-        return apply_blast(target_grid, shooter_grid, x, y, 3, "Depth Charge", bus, shooter_id, target_id)
-    elif effect == "blast_5x5":
-        return apply_blast(target_grid, shooter_grid, x, y, 5, "Hellfire Barrage", bus, shooter_id, target_id)
-    elif effect == "clear_row":
-        return apply_clear_row(target_grid, shooter_grid, y, bus, shooter_id, target_id)
-    elif effect == "clear_col":
-        return apply_clear_col(target_grid, shooter_grid, x, bus, shooter_id, target_id)
-    elif effect == "carpet_bomb":
-        return apply_carpet_bomb(target_grid, shooter_grid, x, y, bus, shooter_id, target_id)
-    elif effect == "sonar":
-        return apply_sonar(target_grid, x, y)
-    elif effect == "scout":
-        return apply_scout(target_grid, x, y)
-    return []
+# Weapon-effect helpers live in engine/abilities.py so engine/actions.py
+# (UseWeaponAction) can reach them without a circular import.
+from engine.abilities import dispatch as _apply_weapon  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -769,18 +462,14 @@ def main() -> None:
     reward_choices: list[Item] = []
     reward_gold: int = 0  # tracks gold earned this battle
     shop_items: list[Item] = []
+    world.set_resource("shop_items", shop_items)
 
     # Battle stats — reset on each new battle
-    stats = {"shots": 0, "hits": 0, "sunk": 0}
-
-    # Clean-sink streak tracker, keyed by shooter id.
-    # A ship sunk without any misses since the previous sink grants a
-    # +0.2 additive gold multiplier that keeps accumulating until a miss
-    # resets it. NPC doesn't earn gold yet but we track symmetrically.
-    streak = {
-        player_id: {"miss_since_sink": 0, "mult": 1.0},
-        npc_id: {"miss_since_sink": 0, "mult": 1.0},
-    }
+    stats = _fresh_stats()
+    # Clean-sink streak tracker, keyed by shooter id. A ship sunk without
+    # any misses since the previous sink grants a +0.2 additive gold
+    # multiplier that keeps accumulating until a miss resets it.
+    streak = _fresh_streak(player_id, npc_id)
 
     audio = world.get_resource("audio")
 
@@ -809,6 +498,8 @@ def main() -> None:
             if event.sunk_ship:
                 stats["sunk"] += 1
         audio.play("shot_fire")
+        # Layer a random cannon boom for impact variety.
+        audio.play(random.choice(("cannon", "cannon2", "cannon3")))
         # Which grid the splash/explosion lands on: player shooting → top (tracking),
         # enemy shooting → bottom (own fleet).
         which = "top" if event.shooter_id == player_id else "bottom"
@@ -953,9 +644,16 @@ def main() -> None:
     bus.on(ChestRevealed, on_chest)
     bus.on(BattleOver, on_battle_over)
 
+    from engine.audio import MUSIC_END_EVENT
+
     while True:
         dt = clock.tick(60)
         mx, my = pygame.mouse.get_pos()
+
+        # Battle-music rotation: pygame fires MUSIC_END_EVENT when the
+        # current track finishes — pick the next random battle track.
+        for _ in pygame.event.get(MUSIC_END_EVENT):
+            audio.advance_battle_music()
 
         # ---------------------------------------------------------------
         # PLACEMENT
@@ -992,9 +690,9 @@ def main() -> None:
                     renderer.add_message(f"Placed {templates[selected_ship].name}", (50, 200, 100))
                     selected_ship = None
                     if player_fleet.ships_placed:
-                        start_battle(world, npc_id, player_id)
+                        start_battle(world, bus, npc_id, player_id)
                         states.replace(State.PLAYING)
-                        audio.play_music("assets/music/battle.ogg")
+                        audio.play_battle_music()
                         renderer.add_message("All ships placed! Battle begins!", (255, 255, 100))
                         npc_say("intro")
                 else:
@@ -1030,19 +728,28 @@ def main() -> None:
 
                 # New action-bar buttons
                 if key_action == "btn_end_turn":
-                    # Manual end-turn: only meaningful if no shot was queued.
-                    if shot is None:
+                    # Manual end-turn: forfeit the rest of the turn. If the
+                    # player typed a coord but didn't commit, give them a hint
+                    # rather than wasting it.
+                    if coord_buffer:
                         renderer.add_message(
-                            "Pick a target — left-click the enemy waters or type a coord (e.g. B7).",
+                            f"Press Enter to commit {coord_buffer.upper()}, or click END TURN again to forfeit.",
                             (200, 180, 80),
                         )
+                        coord_buffer = ""  # let next press actually forfeit
+                    else:
+                        ar = EndTurnAction(entity_id=player_id).execute(world, bus)
+                        renderer.add_message(ar.message, (200, 180, 80))
+                        is_player_turn = False
+                        npc_turn_timer = NPC_TURN_DELAY_MS
+                        selected_weapon = None
                 elif key_action == "btn_powerup":
                     # Auto-select first powerup in the strip if any.
                     powerups = [s for s in inventory.slots if s is not None and not s.is_weapon]
                     if powerups:
                         selected_weapon = powerups[0]
                         renderer.add_message(
-                            f"{selected_weapon.name} — click your fleet to apply",
+                            _powerup_target_hint(selected_weapon),
                             selected_weapon.color,
                         )
                     else:
@@ -1057,7 +764,7 @@ def main() -> None:
                     if pidx < len(powerups):
                         selected_weapon = powerups[pidx]
                         renderer.add_message(
-                            f"{selected_weapon.name} — click your fleet to apply",
+                            _powerup_target_hint(selected_weapon),
                             selected_weapon.color,
                         )
 
@@ -1094,90 +801,104 @@ def main() -> None:
                             renderer.add_message(f"Weapon: {item.name}", item.color)
                         else:
                             renderer.add_message(
-                                f"{item.name} — click your fleet to apply",
+                                _powerup_target_hint(item),
                                 item.color,
                             )
 
-                # Non-weapon item applied on own grid click (shield / move ship)
+                # Non-weapon item applied on own grid click (shield / move ship).
+                # All powerup mutations now route through Actions for network /
+                # AI parity (analysis.md Phase 5.1).
                 if own_click is not None and selected_weapon is not None and not selected_weapon.is_weapon:
                     cx, cy = own_click
-                    applied_msg = None
-                    if selected_weapon.effect == "shield":
-                        strength = int(selected_weapon.extra.get("strength", 1))
-                        ok, msg = apply_shield_to_ship(player_fleet.grid, cx, cy, strength)
-                        applied_msg = msg
-                        if ok:
-                            audio.play("shield_absorb")
-                            renderer.spawn_effect("chest_open", cx, cy, "bottom", 400)
+                    eff = selected_weapon.effect
+                    action = None
+                    sfx = None
+                    if eff in ("shield", "phase_ship"):
+                        action = ShieldAction(
+                            entity_id=player_id, x=cx, y=cy,
+                            strength=int(selected_weapon.extra.get("strength", 1)),
+                        )
+                        sfx = "shield_absorb"
+                    elif eff == "shield_all":
+                        action = ShieldAllAction(
+                            entity_id=player_id,
+                            strength=int(selected_weapon.extra.get("strength", 1)),
+                        )
+                        sfx = "shield_absorb"
+                    elif eff == "repair":
+                        action = RepairAction(entity_id=player_id, x=cx, y=cy)
+                        sfx = "repair"
+                    elif eff == "move_ship":
+                        action = MoveShipAction(
+                            entity_id=player_id, x=cx, y=cy,
+                            direction=int(selected_weapon.extra.get("direction", 1)),
+                        )
+                        sfx = "item_pickup"
+                    if action is not None:
+                        ar = action.execute(world, bus)
+                        renderer.add_message(ar.message, (200, 180, 80))
+                        if ar.succeeded:
+                            if sfx:
+                                audio.play(sfx)
+                            if eff in ("shield", "phase_ship", "repair"):
+                                renderer.spawn_effect("chest_open", cx, cy, "bottom", 400)
                             inventory.consume(selected_weapon)
                             if selected_weapon.uses == 0:
                                 selected_weapon = None
-                    elif selected_weapon.effect == "repair":
-                        ok, msg = apply_repair(player_fleet.grid, cx, cy)
-                        applied_msg = msg
-                        if ok:
-                            audio.play("repair")
-                            renderer.spawn_effect("chest_open", cx, cy, "bottom", 400)
-                            inventory.consume(selected_weapon)
-                            if selected_weapon.uses == 0:
-                                selected_weapon = None
-                    elif selected_weapon.effect == "move_ship":
-                        direction = int(selected_weapon.extra.get("direction", 1))
-                        ok, msg = apply_move_ship(player_fleet.grid, cx, cy, direction)
-                        applied_msg = msg
-                        if ok:
-                            audio.play("item_pickup")
-                            inventory.consume(selected_weapon)
-                            if selected_weapon.uses == 0:
-                                selected_weapon = None
-                    else:
-                        applied_msg = f"{selected_weapon.name} can't target the fleet."
-                    if applied_msg:
-                        renderer.add_message(applied_msg, (200, 180, 80))
+                    elif eff != "reveal_ship":
+                        renderer.add_message(
+                            f"{selected_weapon.name} can't target the fleet.",
+                            (200, 180, 80),
+                        )
+
+                # Reveal-style powerup: click on ENEMY grid to use.
+                if (shot is not None and selected_weapon is not None
+                        and not selected_weapon.is_weapon
+                        and selected_weapon.effect == "reveal_ship"):
+                    ar = RevealShipAction(
+                        entity_id=player_id, target_id=npc_id,
+                        x=shot[0], y=shot[1],
+                    ).execute(world, bus)
+                    renderer.add_message(ar.message, (200, 180, 80))
+                    audio.play("shop_reroll")
+                    inventory.consume(selected_weapon)
+                    if selected_weapon.uses == 0:
+                        selected_weapon = None
+                    shot = None  # consume the click — don't fire as a normal shot
+
+                # Guard against accidental enemy-grid clicks while a non-weapon
+                # powerup is selected — players were losing turns by misclicking.
+                # Reveal-style powerups already handled their click above.
+                if (shot is not None and selected_weapon is not None
+                        and not selected_weapon.is_weapon):
+                    renderer.add_message(
+                        f"{selected_weapon.name} can't fire — press Q to clear it first.",
+                        (200, 180, 80),
+                    )
+                    shot = None
 
                 if shot is not None:
-                    action = ShootAction(
-                        entity_id=player_id,
-                        target_id=npc_id,
-                        x=shot[0],
-                        y=shot[1],
-                    )
-                    result = action.execute(world, bus)
+                    weapon_id = selected_weapon.item_id if (
+                        selected_weapon and selected_weapon.is_weapon
+                    ) else ""
+                    if selected_weapon and selected_weapon.is_weapon and selected_weapon.sound:
+                        audio.play(selected_weapon.sound)
+                    result = UseWeaponAction(
+                        entity_id=player_id, target_id=npc_id,
+                        x=shot[0], y=shot[1], weapon_id=weapon_id,
+                    ).execute(world, bus)
                     if result.succeeded:
-                        is_hit = result.data.get("hit", False)
                         was_shielded = result.data.get("shielded", False)
-
-                        # Apply weapon effects (only on real hit, not shield)
                         if was_shielded:
                             audio.play("shield_absorb")
-
+                        for m in result.data.get("messages", []):
+                            renderer.add_message(m, (255, 140, 50))
                         if selected_weapon and selected_weapon.is_weapon:
-                            if not was_shielded:
-                                if selected_weapon.item_id in ("trebuchet", "catapult_volley", "siege_roller"):
-                                    audio.play("siege_fire")
-                                elif selected_weapon.item_id == "war_wolf":
-                                    audio.play("warwolf")
-                                msgs = _apply_weapon(
-                                    selected_weapon.effect, is_hit,
-                                    npc_fleet.grid, player_fleet.grid,
-                                    shot[0], shot[1], bus, player_id, npc_id,
-                                )
-                                for m in msgs:
-                                    renderer.add_message(m, (255, 140, 50))
-
-                                # Re-check victory after area weapons
-                                if npc_fleet.grid.all_ships_sunk() and not battle_over:
-                                    bus.emit(BattleOver(
-                                        winner_id=player_id,
-                                        loser_id=npc_id,
-                                    ))
-
                             # Consume the weapon — even a shielded shot uses up the charge.
                             if selected_weapon.is_consumable and selected_weapon.effect != "single_shot":
                                 inventory.consume(selected_weapon)
                                 if selected_weapon.uses == 0:
                                     selected_weapon = None
-
                         extra = result.data.get("extra_turn", False)
                         if not extra:
                             is_player_turn = False
@@ -1206,37 +927,21 @@ def main() -> None:
                         if special:
                             slot_idx, npc_weapon = random.choice(special)
 
-                    action = ShootAction(
-                        entity_id=npc_id,
-                        target_id=player_id,
-                        x=shot_x,
-                        y=shot_y,
-                    )
-                    result = action.execute(world, bus)
+                    if npc_weapon and npc_weapon.sound:
+                        audio.play(npc_weapon.sound)
+                    result = UseWeaponAction(
+                        entity_id=npc_id, target_id=player_id,
+                        x=shot_x, y=shot_y,
+                        weapon_id=(npc_weapon.item_id if npc_weapon else ""),
+                    ).execute(world, bus)
                     if result.succeeded:
                         hit = result.data.get("hit", False)
                         was_shielded = result.data.get("shielded", False)
                         sunk = result.data.get("sunk", "")
-
-                        # NPC weapon effects
-                        if npc_weapon:
-                            if not was_shielded:
-                                msgs = _apply_weapon(
-                                    npc_weapon.effect, hit,
-                                    player_fleet.grid, npc_fleet.grid,
-                                    shot_x, shot_y, bus, npc_id, player_id,
-                                )
-                                for m in msgs:
-                                    renderer.add_message(f"Enemy: {m}", (200, 100, 100))
-                                # Check if player lost after area weapon
-                                if player_fleet.grid.all_ships_sunk() and not battle_over:
-                                    bus.emit(BattleOver(
-                                        winner_id=npc_id,
-                                        loser_id=player_id,
-                                    ))
-                            # Consume the weapon — shielded or not, the charge is spent.
-                            if npc_weapon.is_consumable:
-                                npc_inv.consume(npc_weapon)
+                        for m in result.data.get("messages", []):
+                            renderer.add_message(f"Enemy: {m}", (200, 100, 100))
+                        if npc_weapon and npc_weapon.is_consumable:
+                            npc_inv.consume(npc_weapon)
 
                         # AI state tracking
                         sunk_segs = None
@@ -1282,11 +987,33 @@ def main() -> None:
             result = handle_game_over_input(renderer)
             if result == "restart":
                 if player_won:
+                    # Always award liar's dice on victory (per sources.txt — players
+                    # weren't seeing dice often enough). Tunable via rewards.json
+                    # `victory.dice_base`; default to 2 if missing.
+                    try:
+                        dice_award = int(
+                            data_loader.get("rewards")
+                                .get("rewards", {})
+                                .get("victory", {})
+                                .get("dice_base", 2)
+                        )
+                    except Exception:
+                        dice_award = 2
+                    if dice_award > 0:
+                        currency.liars_dice += dice_award
+                        audio.play("gold_collect")
+                        renderer.add_message(
+                            f"Lucky Dice +{dice_award}! ({currency.liars_dice} total)",
+                            (255, 215, 0),
+                        )
                     # Generate reward choices (reward_gold already tracked by on_shot)
                     reward_choices = [get_weighted_random_item() for _ in range(3)]
                     states.replace(State.REWARDS)
                 else:
-                    # Lost — full reset
+                    # Lost — full reset. setup() builds a fresh world; the
+                    # listener closures below pick up the new bindings via
+                    # Python's closure-cell semantics (they read by name on
+                    # each call, so rebinding here propagates).
                     world, bus, renderer, states, player_id, npc_id = setup()
                     screen = renderer.init_display()
                     npc_tag = world.get_component(npc_id, IsNPC)
@@ -1301,23 +1028,26 @@ def main() -> None:
                     npc_fleet = world.get_component(npc_id, Fleet)
                     inventory = world.get_resource("player_inventory")
                     currency = world.get_resource("player_currency")
+                    audio = world.get_resource("audio")
                     selected_ship = None
                     horizontal = True
-                    is_player_turn = True
-                    ai_state = AIState(difficulty="medium")
-                    battle_over = False
-                    player_won = False
-                    selected_weapon = None
-                    npc_turn_timer = 0
-                    coord_buffer = ""
                     reward_choices = []
-                    reward_gold = 0
                     shop_items = []
-                    stats = {"shots": 0, "hits": 0, "sunk": 0}
-                    streak = {
-                        player_id: {"miss_since_sink": 0, "mult": 1.0},
-                        npc_id: {"miss_since_sink": 0, "mult": 1.0},
-                    }
+                    world.set_resource("shop_items", shop_items)
+                    rb = _reset_battle_state(
+                        player_id, npc_id,
+                        difficulty=(npc_tag.difficulty if npc_tag else "medium"),
+                    )
+                    is_player_turn = rb.is_player_turn
+                    ai_state = rb.ai_state
+                    battle_over = rb.battle_over
+                    player_won = rb.player_won
+                    selected_weapon = rb.selected_weapon
+                    npc_turn_timer = rb.npc_turn_timer
+                    coord_buffer = rb.coord_buffer
+                    reward_gold = rb.reward_gold
+                    stats = rb.stats
+                    streak = rb.streak
                     bus.on(ShotFired, on_shot)
                     bus.on(ChestRevealed, on_chest)
                     bus.on(BattleOver, on_battle_over)
@@ -1354,6 +1084,7 @@ def main() -> None:
                             renderer.add_message("Inventory full! Reward lost.", (200, 50, 50))
                         # Generate shop inventory and move to shop
                         shop_items = get_shop_items(random.randint(3, 4))
+                        world.set_resource("shop_items", shop_items)
                         audio.play_music("assets/music/shop.ogg")
                         states.replace(State.SHOPPING)
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -1366,6 +1097,7 @@ def main() -> None:
                         else:
                             renderer.add_message("Inventory full! Reward lost.", (200, 50, 50))
                         shop_items = get_shop_items(random.randint(3, 4))
+                        world.set_resource("shop_items", shop_items)
                         audio.play_music("assets/music/shop.ogg")
                         states.replace(State.SHOPPING)
 
@@ -1387,16 +1119,11 @@ def main() -> None:
                     if hasattr(renderer, "_shop_inv_rects"):
                         for i, rect in enumerate(renderer._shop_inv_rects):
                             if rect.collidepoint(event.pos):
-                                item = inventory.slots[i] if i < len(inventory.slots) else None
-                                if item is not None:
-                                    sale_price = max(1, get_shop_price(item) // 2)
-                                    currency.gold += sale_price
-                                    inventory.remove_at(i)
+                                ar = SellAction(entity_id=player_id, slot_index=i).execute(world, bus)
+                                color = (255, 215, 0) if ar.succeeded else (200, 50, 50)
+                                renderer.add_message(ar.message, color)
+                                if ar.succeeded:
                                     audio.play("gold_collect")
-                                    renderer.add_message(
-                                        f"Sold {item.name} for {sale_price}g",
-                                        (255, 215, 0),
-                                    )
                                 break
 
                 if event.type == pygame.KEYDOWN:
@@ -1409,25 +1136,26 @@ def main() -> None:
                         buy_idx = event.key - pygame.K_1
 
                     if buy_idx is not None and buy_idx < len(shop_items):
-                        item = shop_items[buy_idx]
-                        price = get_shop_price(item)
-                        if currency.gold >= price and inventory.has_empty_slot():
-                            currency.gold -= price
-                            inventory.add_item(item)
+                        item = shop_items[buy_idx]  # for color hint pre-buy
+                        ar = BuyAction(entity_id=player_id, shop_index=buy_idx).execute(world, bus)
+                        color = item.color if ar.succeeded else (200, 50, 50)
+                        renderer.add_message(ar.message, color)
+                        if ar.succeeded:
                             audio.play("shop_buy")
-                            renderer.add_message(f"Bought {item.name} for {price}g", item.color)
-                            shop_items.pop(buy_idx)
-                        elif currency.gold < price:
-                            renderer.add_message("Not enough gold!", (200, 50, 50))
-                        else:
-                            renderer.add_message("Inventory full!", (200, 50, 50))
+                        # shop_items is a reference to the same list as the world
+                        # resource — Action mutated it in place.
 
                     # Liar's dice to refresh shop
                     if event.key == pygame.K_d and currency.liars_dice > 0:
-                        currency.liars_dice -= 1
-                        shop_items = get_shop_items(random.randint(3, 4))
-                        audio.play("shop_reroll")
-                        renderer.add_message("Shop refreshed! (-1 die)", (255, 215, 0))
+                        ar = RerollShopAction(
+                            entity_id=player_id, count=random.randint(3, 4),
+                        ).execute(world, bus)
+                        if ar.succeeded:
+                            shop_items = world.get_resource("shop_items")
+                            audio.play("shop_reroll")
+                            renderer.add_message(ar.message, (255, 215, 0))
+                        else:
+                            renderer.add_message(ar.message, (200, 50, 50))
 
                     # Continue to next battle
                     if event.key == pygame.K_SPACE:
@@ -1470,19 +1198,20 @@ def main() -> None:
                         # Reset battle state
                         selected_ship = None
                         horizontal = True
-                        is_player_turn = True
-                        ai_state = AIState(difficulty=npc_tag.difficulty if npc_tag else "medium")
-                        battle_over = False
-                        player_won = False
-                        selected_weapon = None
-                        npc_turn_timer = 0
-                        coord_buffer = ""
-                        reward_gold = 0
-                        stats = {"shots": 0, "hits": 0, "sunk": 0}
-                        streak = {
-                            player_id: {"miss_since_sink": 0, "mult": 1.0},
-                            npc_id: {"miss_since_sink": 0, "mult": 1.0},
-                        }
+                        rb = _reset_battle_state(
+                            player_id, npc_id,
+                            difficulty=npc_tag.difficulty if npc_tag else "medium",
+                        )
+                        is_player_turn = rb.is_player_turn
+                        ai_state = rb.ai_state
+                        battle_over = rb.battle_over
+                        player_won = rb.player_won
+                        selected_weapon = rb.selected_weapon
+                        npc_turn_timer = rb.npc_turn_timer
+                        coord_buffer = rb.coord_buffer
+                        reward_gold = rb.reward_gold
+                        stats = rb.stats
+                        streak = rb.streak
 
                         states.replace(State.PLACEMENT)
                         audio.play_music("assets/music/menu_theme.ogg")
@@ -1502,6 +1231,6 @@ if __name__ == "__main__":
     from mp_battle import parse_mp_args, run_multiplayer
     mp = parse_mp_args(_sys.argv[1:])
     if mp is not None:
-        role, host, port = mp
-        _sys.exit(run_multiplayer(role, host, port))
+        role, host, port, name = mp
+        _sys.exit(run_multiplayer(role, host, port, name=name))
     main()

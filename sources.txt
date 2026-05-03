@@ -1,0 +1,47 @@
+
+
+We should continue implementing everything from the plan.md,
+
+but consider these following tasks in this document as an absolute high priority. So add these all into the plan, and with simple strategic order.
+
+
+We also have additional tasks in analysis.md, add those in too, which will be implemented later towards the end (whenever makes sense).
+
+Create about 10 more abilities, make them more interesting and more unique than many of the existing ones. Some overpowered.
+Get rid of single-shot weapon.
+
+
+Things like snipers or cannons, less armour ones, they arent much fun.
+
+
+Use existing assets where available, go a bit crazy.
+
+
+Upgrade and buff some existing shitty items such as the wolf. The tile hopping ones should be more infections.
+
+The worse items should be cheaper, and with more uses. And the more overpowered items, 1-2 uses and more expensive at the shop, and less common to find by random chance (though this should occure more frequently across the board)
+
+There are still no liars dice being received, they should be given more abundantly, in the game finding them randomly; and make sure they are given to the player at the end of a battle before the shop.
+
+
+We have a bunch of assets/newsounds  we should use these somewhere and place the files in appropriate location. We should use the long songs as random soundtracks during battle, it shouldnt be the same song the entire time.
+
+
+
+
+If you don't have any assets that you need or desire, you should write that to @desired-assets.md
+
+
+I think the architecture of things like items and weapons and upgrades should be a simple dictionary tyle map of:
+- item
+- type
+- effect
+- image
+- image2
+- sound
+- droprate
+- shoprate
+- shopcost_avg
+- etc
+
+and what ever other fields would make the logic and production of new items and modifications simple.

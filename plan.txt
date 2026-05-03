@@ -1,0 +1,29 @@
+greater variety of weapons
+redesign of the retreat mechanic. players can retreat into hit tiles.
+more items throughout the game
+you should get one liar's dice at the end of the battle. players should find more throughout the game.
+balance the wolf/annihilate skills as they are inferior to the aoe tile clearing abilities
+new background music**
+
+
+
+There are some image sprites which are used in a way that does not preserve their aspect ratio, for example the enemy NPC profiles.
+
+One serious problem with multiplayer is that there are no items. A shop should be shown after the first game, the items and money etc should be progressed. THe default is "best of 7" games.
+
+The items system should work similar to multiplayer. And code should be reused where appropriate.
+
+Also in multiplayer you should be able to pass your username "--name xxxx".
+
+
+The game window should be resizable, while keeping the boardsize constant. The boardsize should be larger than it currently is, each taking up ~45% of the screen size vertically.
+When the window is small, a lot of the information is compressed.
+
+When the game window is expanded or fullscreened, the information on the side takes up more space, with a sleek modern design. 
+We want to follow the image.
+
+The water should be dynamic.
+
+Design as many low cost high impact tweaks to turn this game amazing, without taking too dangerous or risky overhall directions that can not be solved through problem solving.
+
+

@@ -40,28 +40,34 @@ SHOP_PRICES: dict[str, int] = {}
 
 @dataclass
 class Item:
-    """A game item — weapon, powerup, or consumable."""
+    """A game item — weapon or powerup. Schema (data/items.json):
+
+      id, name, type, effect, rarity, uses,
+      image, image2, sound, droprate, shoprate, shopcost_avg,
+      description, extra(...)
+    """
     item_id: str
     name: str
     description: str
     rarity: Rarity
     uses: int  # -1 = infinite
-    effect: str  # effect key for the game logic to interpret
-    extra: dict = field(default_factory=dict)  # effect-specific data (strength, direction, etc.)
+    effect: str
+    type: str = "weapon"  # "weapon" | "powerup"
+    image: str = ""       # e.g. "weapon_napalm" → assets/items/weapon_napalm.png
+    image2: str = ""
+    sound: str = ""       # audio key registered in AudioManager
+    droprate: int = 0     # weight in chest pool (0 = never drops in chests)
+    shoprate: int = 0     # weight in shop pool (0 = never appears in shop)
+    shopcost_avg: int = 0 # gold price; 0 = use rarity table fallback
+    extra: dict = field(default_factory=dict)
 
     @property
     def color(self) -> tuple[int, int, int]:
         return RARITY_COLORS.get(self.rarity.value, (200, 200, 200))
 
-    WEAPON_EFFECTS = {
-        "single_shot", "napalm", "sniper", "scatter",
-        "blast_3x3", "blast_5x5", "clear_row", "clear_col",
-        "carpet_bomb", "sonar", "scout",
-    }
-
     @property
     def is_weapon(self) -> bool:
-        return self.effect in self.WEAPON_EFFECTS
+        return self.type == "weapon"
 
     @property
     def is_consumable(self) -> bool:
@@ -85,6 +91,13 @@ class Item:
             rarity=self.rarity,
             uses=self.uses,
             effect=self.effect,
+            type=self.type,
+            image=self.image,
+            image2=self.image2,
+            sound=self.sound,
+            droprate=self.droprate,
+            shoprate=self.shoprate,
+            shopcost_avg=self.shopcost_avg,
             extra=dict(self.extra),
         )
 
@@ -129,12 +142,7 @@ class Inventory:
         return None
 
     def consume(self, item: Item) -> bool:
-        """Drop one charge from `item`; remove from inventory if exhausted.
-
-        Returns True if the item was located in the inventory and a use was
-        spent. Compares by identity so charges on a stacked-but-distinct item
-        are accounted for correctly.
-        """
+        """Drop one charge from `item`; remove from inventory if exhausted."""
         for i, slot in enumerate(self.slots):
             if slot is item:
                 slot.use()
@@ -163,53 +171,74 @@ class Currency:
 # Item catalog — loaded from JSON
 # ---------------------------------------------------------------------------
 
+_ALL_ITEMS: list[Item] = []
 _ALL_WEAPONS: list[Item] = []
 _ALL_POWERUPS: list[Item] = []
-_ALL_ITEMS: list[Item] = []
+
+
+_KNOWN_FIELDS = {
+    "id", "name", "description", "rarity", "uses", "effect",
+    "type", "image", "image2", "sound",
+    "droprate", "shoprate", "shopcost_avg",
+}
+
+
+def _build_item(d: dict, default_type: str = "weapon") -> Item:
+    """Create an Item from a JSON dict, packing unknown keys into extra.
+
+    Accepts both the new unified schema and the legacy weapons/powerups
+    layout (where `type` is implied by which list the entry came from).
+    """
+    extras_inline = d.get("extra")
+    if isinstance(extras_inline, dict):
+        extra = dict(extras_inline)
+    else:
+        extra = {k: v for k, v in d.items() if k not in _KNOWN_FIELDS and k != "extra"}
+    return Item(
+        item_id=d["id"],
+        name=d["name"],
+        description=d.get("description", ""),
+        rarity=Rarity(d.get("rarity", "common")),
+        uses=int(d.get("uses", 1)),
+        effect=d["effect"],
+        type=d.get("type", default_type),
+        image=d.get("image", ""),
+        image2=d.get("image2", ""),
+        sound=d.get("sound", ""),
+        droprate=int(d.get("droprate", 0)),
+        shoprate=int(d.get("shoprate", 0)),
+        shopcost_avg=int(d.get("shopcost_avg", 0)),
+        extra=extra,
+    )
 
 
 def load_item_catalog(path: str | None = None) -> None:
     """Load items from JSON into the catalog. Call once at startup."""
-    global _ALL_WEAPONS, _ALL_POWERUPS, _ALL_ITEMS
+    global _ALL_ITEMS, _ALL_WEAPONS, _ALL_POWERUPS
 
     if path is None:
         path = str(Path(__file__).parent.parent / "data" / "items.json")
     with open(path) as f:
         data = json.load(f)
 
-    # Load rarity info
     for k, v in data.get("rarity_colors", {}).items():
         RARITY_COLORS[k] = tuple(v)
     RARITY_WEIGHTS.update(data.get("rarity_weights", {}))
     SHOP_PRICES.update(data.get("shop_prices", {}))
 
-    _ALL_WEAPONS = []
-    for w in data.get("weapons", []):
-        item = Item(
-            item_id=w["id"],
-            name=w["name"],
-            description=w["description"],
-            rarity=Rarity(w["rarity"]),
-            uses=w["uses"],
-            effect=w["effect"],
-            extra={k: v for k, v in w.items() if k not in ("id", "name", "description", "rarity", "uses", "effect")},
-        )
-        _ALL_WEAPONS.append(item)
+    _ALL_ITEMS = []
+    if "items" in data:
+        for entry in data["items"]:
+            _ALL_ITEMS.append(_build_item(entry))
+    else:
+        # Legacy: separate weapons / powerups arrays.
+        for w in data.get("weapons", []):
+            _ALL_ITEMS.append(_build_item(w, default_type="weapon"))
+        for p in data.get("powerups", []):
+            _ALL_ITEMS.append(_build_item(p, default_type="powerup"))
 
-    _ALL_POWERUPS = []
-    for p in data.get("powerups", []):
-        item = Item(
-            item_id=p["id"],
-            name=p["name"],
-            description=p["description"],
-            rarity=Rarity(p["rarity"]),
-            uses=p["uses"],
-            effect=p["effect"],
-            extra={k: v for k, v in p.items() if k not in ("id", "name", "description", "rarity", "uses", "effect")},
-        )
-        _ALL_POWERUPS.append(item)
-
-    _ALL_ITEMS = _ALL_WEAPONS + _ALL_POWERUPS
+    _ALL_WEAPONS = [i for i in _ALL_ITEMS if i.is_weapon]
+    _ALL_POWERUPS = [i for i in _ALL_ITEMS if not i.is_weapon]
 
 
 def get_random_item(rarity_filter: str | None = None) -> Item:
@@ -222,14 +251,25 @@ def get_random_item(rarity_filter: str | None = None) -> Item:
     return random.choice(pool).copy()
 
 
+def _shop_weight(item: Item) -> int:
+    if item.shoprate > 0:
+        return item.shoprate
+    return RARITY_WEIGHTS.get(item.rarity.value, 10)
+
+
+def _drop_weight(item: Item) -> int:
+    if item.droprate > 0:
+        return item.droprate
+    return RARITY_WEIGHTS.get(item.rarity.value, 10)
+
+
 def get_weighted_random_item() -> Item:
-    """Get a random item weighted by rarity."""
-    # Build pool with weights
-    weighted_pool: list[Item] = []
-    for item in _ALL_ITEMS:
-        weight = RARITY_WEIGHTS.get(item.rarity.value, 10)
-        weighted_pool.extend([item] * weight)
-    return random.choice(weighted_pool).copy()
+    """Get a random item weighted by shop rate (general fallback)."""
+    pool = [i for i in _ALL_ITEMS if i.shoprate > 0 or i.droprate > 0]
+    if not pool:
+        pool = list(_ALL_ITEMS)
+    weights = [max(1, _shop_weight(i)) for i in pool]
+    return random.choices(pool, weights=weights, k=1)[0].copy()
 
 
 def get_item_by_id(item_id: str) -> Item | None:
@@ -241,15 +281,21 @@ def get_item_by_id(item_id: str) -> Item | None:
 
 
 def get_shop_items(count: int = 4) -> list[Item]:
-    """Generate a random shop inventory."""
+    """Generate a random shop inventory weighted by per-item shoprate."""
+    pool = [i for i in _ALL_ITEMS if i.shoprate > 0]
+    if not pool:
+        pool = [i for i in _ALL_ITEMS if i.item_id != "standard_shot"]
+    weights = [max(1, _shop_weight(i)) for i in pool]
     items = []
     for _ in range(count):
-        items.append(get_weighted_random_item())
+        items.append(random.choices(pool, weights=weights, k=1)[0].copy())
     return items
 
 
 def get_shop_price(item: Item) -> int:
-    """Get the gold price for an item based on rarity."""
+    """Per-item shopcost_avg if set, otherwise rarity table."""
+    if item.shopcost_avg > 0:
+        return item.shopcost_avg
     return SHOP_PRICES.get(item.rarity.value, 25)
 
 
@@ -275,32 +321,28 @@ def _weighted_pick(entries: list[dict], weight_key: str = "weight"):
 
 
 def _item_within_rarity(rarity_max: str) -> Item | None:
-    """Return a weighted random item whose rarity is <= rarity_max."""
+    """Return a random item with rarity <= rarity_max, weighted by droprate."""
     if rarity_max not in _RARITY_ORDER:
         return get_weighted_random_item()
     max_idx = _RARITY_ORDER.index(rarity_max)
     allowed = {r for i, r in enumerate(_RARITY_ORDER) if i <= max_idx}
-    pool: list[Item] = []
-    for item in _ALL_ITEMS:
-        if item.rarity.value not in allowed:
-            continue
-        weight = RARITY_WEIGHTS.get(item.rarity.value, 10)
-        pool.extend([item] * weight)
+    pool = [i for i in _ALL_ITEMS if i.rarity.value in allowed and i.droprate > 0]
+    if not pool:
+        pool = [i for i in _ALL_ITEMS if i.rarity.value in allowed and i.item_id != "standard_shot"]
     if not pool:
         return None
-    return random.choice(pool).copy()
+    weights = [max(1, _drop_weight(i)) for i in pool]
+    return random.choices(pool, weights=weights, k=1)[0].copy()
 
 
 def roll_chest_loot() -> dict:
     """Roll one chest's loot from data/chests.json.
 
-    Returns a dict describing the drop, with a ``type`` key:
+    Returns a dict with a ``type`` key:
       - {"type": "gold", "amount": int}
       - {"type": "dice", "amount": int}
       - {"type": "item", "item": Item}
       - {"type": "empty"}
-
-    Falls back to a random item if the chests config can't be loaded.
     """
     from engine.data_loader import get
 
@@ -310,7 +352,6 @@ def roll_chest_loot() -> dict:
         item = get_weighted_random_item()
         return {"type": "item", "item": item} if item else {"type": "empty"}
 
-    # Pick a table by its outer weight.
     table_entries = [{"name": name, **tbl} for name, tbl in tables.items()]
     table = _weighted_pick(table_entries)
     if not table:

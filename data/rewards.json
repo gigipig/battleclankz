@@ -4,7 +4,7 @@
             "gold_base": 30,
             "gold_per_ship_alive": 10,
             "gold_per_enemy_sunk": 5,
-            "dice_base": 1,
+            "dice_base": 2,
             "bonus_items": {
                 "flawless_victory": {
                     "condition": "no_ships_lost",

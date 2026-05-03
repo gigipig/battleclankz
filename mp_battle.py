@@ -39,7 +39,21 @@ from engine import data_loader
 from engine.game_state import StateStack, State
 from engine.grid import BattleGrid, TileState, load_ship_templates
 from engine.battle_renderer import BattleRenderer
-from engine.audio import load_all_audio
+from engine.audio import load_all_audio, MUSIC_END_EVENT
+
+
+# Stored once by run_multiplayer so the placement/battle inner loops can
+# advance the battle playlist on MUSIC_END_EVENT without threading the
+# audio manager through every helper signature.
+_AUDIO = None
+
+
+def _drain_music_events() -> None:
+    """Advance the battle-music playlist if the current track ended."""
+    if _AUDIO is None:
+        return
+    if pygame.event.get(MUSIC_END_EVENT):
+        _AUDIO.advance_battle_music()
 from engine.items import Inventory, Currency, load_item_catalog
 
 from network import protocol
@@ -102,6 +116,8 @@ def _run_placement(
         dt = clock.tick(60)
         mx, my = pygame.mouse.get_pos()
         cursor = renderer.screen_to_grid(mx, my, "bottom")
+
+        _drain_music_events()
 
         # --- Network drain (remote may signal 'placed' at any moment) ---
         for kind, payload in peer.drain():
@@ -223,6 +239,8 @@ def _run_battle(
         dt = clock.tick(60)
         mx, my = pygame.mouse.get_pos()
         cursor = renderer.screen_to_grid(mx, my, "top")
+
+        _drain_music_events()
 
         # --- Network drain ---
         for kind, payload in peer.drain():
@@ -448,7 +466,7 @@ def _rematch_prompt(
 # ---------------------------------------------------------------------------
 
 def run_multiplayer(role: str, host_addr: Optional[str] = None,
-                    port: int = DEFAULT_PORT) -> int:
+                    port: int = DEFAULT_PORT, name: Optional[str] = None) -> int:
     """role is 'host' or 'join'. Returns process exit code."""
     # Refuse privileged ports up front. Binding below 1024 needs root, and
     # running the game as root usually breaks PulseAudio / home-dir access.
@@ -470,6 +488,8 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
     screen = renderer.init_display()
     pygame.display.set_caption(f"Clankship — LAN ({role})")
     audio = load_all_audio()
+    global _AUDIO
+    _AUDIO = audio
 
     # Announce & connect
     if role == "host":
@@ -500,7 +520,7 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
 
     # Handshake
     seed = random.randint(0, 1_000_000)
-    my_name = role
+    my_name = (name or "").strip() or role
     content_hash = data_loader.content_hash()
     peer.send(protocol.KIND_HELLO, {
         "version": protocol.PROTOCOL_VERSION,
@@ -570,7 +590,7 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
     currency = Currency()
     inventory = Inventory()
 
-    audio.play_music("assets/music/battle.ogg")
+    audio.play_battle_music()
 
     while True:
         # --- Placement ---
@@ -602,18 +622,34 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
 # CLI
 # ---------------------------------------------------------------------------
 
-def parse_mp_args(argv: list[str]) -> Optional[tuple[str, Optional[str], int]]:
-    """Return (role, host, port) if argv asks for MP, else None.
+def parse_mp_args(argv: list[str]) -> Optional[tuple[str, Optional[str], int, Optional[str]]]:
+    """Return (role, host, port, name) if argv asks for MP, else None.
 
     Accepted forms:
         --host
         --host 5565
         --join 192.168.1.5
         --join 192.168.1.5:5565
+
+    Optional anywhere after the role:
+        --name <username>
     """
     if not argv:
         return None
     args = list(argv)
+
+    # Pull out --name (and its value) wherever it sits in the arg list,
+    # so it composes with --host / --join in either order.
+    name: Optional[str] = None
+    for i, a in enumerate(args):
+        if a == "--name" and i + 1 < len(args):
+            name = args[i + 1]
+            del args[i:i + 2]
+            break
+
+    if not args:
+        return None
+
     if args[0] == "--host":
         port = DEFAULT_PORT
         if len(args) >= 2:
@@ -621,7 +657,7 @@ def parse_mp_args(argv: list[str]) -> Optional[tuple[str, Optional[str], int]]:
                 port = int(args[1])
             except ValueError:
                 pass
-        return ("host", None, port)
+        return ("host", None, port, name)
     if args[0] == "--join":
         if len(args) < 2:
             return None
@@ -635,14 +671,14 @@ def parse_mp_args(argv: list[str]) -> Optional[tuple[str, Optional[str], int]]:
         else:
             host = target
             port = DEFAULT_PORT
-        return ("join", host, port)
+        return ("join", host, port, name)
     return None
 
 
 if __name__ == "__main__":
     parsed = parse_mp_args(sys.argv[1:])
     if parsed is None:
-        print("usage: python3 mp_battle.py --host [port] | --join HOST[:port]")
+        print("usage: python3 mp_battle.py --host [port] | --join HOST[:port] [--name NAME]")
         sys.exit(2)
-    role, host, port = parsed
-    sys.exit(run_multiplayer(role, host, port))
+    role, host, port, name = parsed
+    sys.exit(run_multiplayer(role, host, port, name=name))

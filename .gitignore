@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual envs
+venv/
+.venv/
+env/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+build/
+dist/
+*.spec
+
+# Pip log artifacts (e.g. "=2.0", "=2.5" from a misquoted pip install)
+=*
+
+# Working notes / scratch
+*.save
+plan.md.save
+architecture.txt
+fucked.png
+sc.png
+sc2.png
+
+# Bulk asset dumps not used by the game
+Assets-Named/
+Assets-Unique/

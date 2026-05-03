@@ -167,9 +167,20 @@ class BattleGrid:
     # ------------------------------------------------------------------
 
     def spawn_chests(self, count: int | None = None) -> list[tuple[int, int]]:
-        """Spawn hidden chests on random empty water tiles. Call after all ships placed."""
+        """Spawn hidden chests on random empty water tiles. Call after all ships placed.
+
+        When `count` is None, reads `data/chests.json::chests.max_per_board`
+        (defaulting to 5) and spawns 3..max so each board has a generous
+        sprinkle of loot.
+        """
         if count is None:
-            count = random.randint(3, 4)
+            try:
+                from engine.data_loader import get
+                cfg = get("chests").get("chests", {})
+                cap = int(cfg.get("max_per_board", 5))
+            except Exception:
+                cap = 5
+            count = random.randint(3, max(3, cap))
         water_tiles = []
         for row in range(self.size):
             for col in range(self.size):

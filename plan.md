@@ -4,6 +4,97 @@ The headline goal is a **graphical redesign toward `design-template.png`** — a
 
 ---
 
+## Phase A — Content/Balance Sprint *(highest priority — from `sources.txt`)*
+
+These land BEFORE Phase 2/3 polish since they directly drive moment-to-moment fun. Strategic order: schema → content → drops/economy → audio → cleanup.
+
+### A1. Item-schema refactor *(unlocks everything else)*
+
+Move `data/items.json` to a **single unified dictionary spec** so adding/tuning items is a one-line edit, not a code change. Per `sources.txt`:
+
+```json
+{
+  "id": "...", "name": "...", "type": "weapon|powerup",
+  "effect": "...", "rarity": "...", "uses": N,
+  "image": "assets/items/weapon_x.png",
+  "image2": "assets/items/weapon_x_alt.png",
+  "sound": "assets/sfx/x.ogg",
+  "droprate": <weight in chest pool>,
+  "shoprate": <weight in shop pool>,
+  "shopcost_avg": <gold>,
+  "extra": { ... effect-specific ... }
+}
+```
+
+- Update `engine/items.py`: `Item` dataclass gains `image`, `image2`, `sound`, `droprate`, `shoprate`, `shopcost_avg`. Loader reads new fields, falls back to rarity defaults if missing.
+- `get_shop_items()` → weights by per-item `shoprate` (or `RARITY_WEIGHTS` if missing).
+- `roll_chest_loot()` item branch → weights by per-item `droprate` (or `RARITY_WEIGHTS`).
+- `get_shop_price()` returns `shopcost_avg` when set, else rarity table.
+- `data/shop.json` price overrides become redundant — delete the duplication.
+- `engine/battle_renderer.py` reads `item.image` / `item.image2` instead of hard-coded sprite key map.
+- `engine/audio.py` autoloads any item-declared `sound`.
+
+### A2. New abilities (≥10), more unique, some overpowered
+
+Add to `data/items.json`. Reuse existing icons where the meaning carries. Examples:
+
+| ID | Type | Effect | Rarity | Uses | Notes |
+|---|---|---|---|---|---|
+| `plague_strike` | weapon | `napalm_chain` | rare | 2 | 70% spread, can chain up to 4 tiles — "infectious" per sources |
+| `kraken_grasp` | weapon | `cross_strike` | epic | 1 | + pattern: target + 4 cardinal neighbors |
+| `meteor_shower` | weapon | `random_barrage` | epic | 1 | 6 random tiles on enemy grid, weighted toward unknown |
+| `soul_burn` | weapon | `napalm_chain` | epic | 1 | 100% spread, chains 6 tiles |
+| `tidal_wave` | weapon | `clear_diag` | epic | 1 | Hits both diagonals through target |
+| `void_implosion` | weapon | `blast_3x3_chain` | legendary | 1 | 3x3 + 50% chance each hit triggers a second 3x3 — OP, expensive, rare drop |
+| `ghost_ship` | powerup | `phase_ship` | rare | 1 | One ship becomes immune to next 2 hits (different from shield: re-rolls position once) |
+| `oracle_eye` | powerup | `reveal_ship` | rare | 1 | Reveals one full enemy ship's location |
+| `chain_lightning` | weapon | `chain` | rare | 2 | Hit + jumps to 2 random unknowns |
+| `nuke` | weapon | `blast_5x5` | legendary | 1 | OP — 1 use, expensive, rare drop |
+| `siren_song` | powerup | `swap_ships` | epic | 1 | Swap positions of two of your own ships |
+| `barnacle_armor` | powerup | `shield_all` | epic | 1 | +1 shield to every ship |
+
+Implement effect dispatchers in `main.py::_apply_weapon` (and the matching apply_* helpers) for any new effect keys. Re-use `apply_area_effect` so events still flow correctly.
+
+### A3. Buff weak items (war_wolf, tile-hopping spreaders)
+
+- `war_wolf`: chance 45% → 75%; chain 1 → 3; can hit own-ship-adjacent unknowns.
+- `napalm`: chance 45% → 65%; chain 1 → 3.
+- `catapult_volley`: extra splashes 1-2 → 2-3.
+- "Tile hopping ones" should chain further per `sources.txt` ("more infectious"). Implement a generic `apply_chain_spread(chance, max_chain)` and route napalm/war_wolf/plague_strike through it.
+
+### A4. Remove the "single-shot weapon" item
+
+Per `sources.txt`: drop the cannon/sniper-style **single-target one-shot kill** item. Concretely: remove `sniper` (Turbo Missile) from `data/items.json` weapons list, the shop pool, and the `_apply_weapon` dispatch. The default `standard_shot` (basic attack) **stays** — it's the baseline shot, not the dud being complained about.
+
+### A5. Shop/chest rebalance
+
+- Cheap items get **more uses, lower price** (e.g. shield_weak: 1 use → 3 uses, 10g → 8g).
+- OP items get **1-2 uses, higher price, lower shop weight, lower chest weight** (e.g. legendary 1 use, 200g, shop weight 2, chest weight 2).
+- Bump per-board chest count `data/chests.json::max_per_board` 3 → 5.
+- Item-type drops in chests should be *more common across the board*. Bump item-drop weight in every loot table by ~30%.
+- Liar's-dice drops in chests: bump `amount_min/amount_max` and dice-drop weight in every table.
+
+### A6. End-of-battle dice award (before shop)
+
+In `main.py` REWARDS state transition into SHOPPING: award `currency.liars_dice += 1` (win) or `+0` (loss already gives nothing) before generating shop. Show a message: "Lucky Dice +1". Mirror in `mp_battle.py` between rounds.
+
+### A7. Audio — cannon SFX + random battle soundtrack rotation
+
+- Move `assets/newsounds/cannon*.mp3` → `assets/sfx/`. Wire `cannon` SFX key in `engine/audio.py` and play on every shot fire (replacing or layering with the existing `shot_fire`).
+- Move long mp3 tracks (`04. Cavern of Anger.mp3`, `12. Den.mp3`, `15. Arakaali.mp3`, `19. Solaris Temple.mp3`, `24. Belly of the Beast.mp3`, `35. Bridge Encampment.mp3`, `37. Oriath Dock.mp3`) → `assets/music/battle/`.
+- `AudioManager.play_battle_music()`: picks a random track from `assets/music/battle/`. When a track ends (poll `pygame.mixer.music.get_busy()`), pick the next random one (no immediate repeat). Use `pygame.mixer.music.set_endevent(USEREVENT)` so the main loop can rotate.
+- `assets/newsounds/shrine*.x-wav` and `acceleration.x-wav`: rename to `.wav`, route to chest reveal / item pickup.
+
+### A8. Desired-assets.md
+
+After above lands, list any sound or icon we still need (most should be covered by existing assets + newsounds rotation).
+
+### Sequencing
+
+A1 (schema) → A2 (new items use new schema) → A3-A5 (balance edits) → A6 (dice award, ~10 LoC) → A7 (audio wiring) → A8 (audit gap doc).
+
+---
+
 ## Guiding constraints
 
 - **Don't break the ECS / action / network layers.** All changes must remain compatible with the host-authoritative `Action` flow (`network/peer.py` + `network/protocol.py`). Rendering changes never alter authoritative state.
@@ -92,11 +183,11 @@ Reuse `draw_panel` on the existing `render_placement`, `render_shop`, `render_re
 
 ---
 
-## Phase 2 — Dynamic water + ambient polish
+## Phase 2 — Ambient polish
 
 Cheap wins that make the redesigned screen feel alive.
 
-1. **Animated water tiles.** Pre-bake 4 frames of the water texture with shifted ripple offsets; `BattleRenderer` cycles frames at ~3 fps. Pre-bake at current `cell_size`; rebuild on resize.
+1. **~~Animated water tiles.~~** *Dropped — will use a screenshot / animated gif in marketing copy instead. Static water reads fine in-game.*
 2. **Pulse on hover.** Cursor cell border alpha sin-waves between 60% and 100% over 800ms.
 3. **Hit/miss feedback flash.** When a shot resolves, briefly flash the entire enemy-grid panel border in pink (hit) or cyan (miss) for 200ms via the existing `Effect` system.
 4. **Battle-log fade-in.** New log entries slide in from the right with a 250ms fade.
@@ -109,7 +200,7 @@ Items already on the wishlist (`plan.txt`, `plan-first.md`) that the new layout 
 
 1. **Resizable + larger boards** — covered structurally in Phase 0, but also tune defaults so each grid takes ~45% viewport height at 1280×800.
 2. **Aspect-ratio fix for portraits.** In `_load_sprite`, when target size is square, letterbox non-square sources instead of stretching. Affects NPC portraits called out in `plan-first.md`.
-3. **Retreat into hit tiles.** Extend `engine/grid.py::retreat()` so a ship can occupy previously-hit tiles (ship segments take damage on entry equal to existing hits). Wire to the new `RETREAT` button.
+3. **~~Retreat into hit tiles.~~** *Dropped — the movement-into-hit-tiles rule contradicts core battleships rules and the current implementation is buggy. The `RETREAT` button stays as a hook for a future, properly-spec'd retreat mechanic.*
 4. **Multiplayer items + shop.** Today MP has no economy. Make the host run the same shop/reward flow between rounds, broadcasting offers/picks via a new `SHOP_OFFER` / `SHOP_PICK` action in `engine/actions.py` + `network/protocol.py`. Default match length: best-of-7 (configurable via flag).
 5. **`--name` flag for MP.** Already partially supported in CLI parsing; thread through `network/peer.py` so the opponent's panel uses the chosen name instead of "Player 2".
 6. **End-of-battle liar's dice.** Award 1 dice on win; tune drop tables in `data/chests.json` and `data/rewards.json` so dice show up mid-game.
@@ -141,3 +232,16 @@ Only after the redesigned UI is shippable with placeholders.
 | 4 — Asset pass | M | Low | Last, by design |
 
 Anything risky (the MP shop sync in 3.4, the retreat-into-hit-tiles rules in 3.3) should land behind a feature flag in `engine/game_state.py` so a bad iteration doesn't break solo play.
+
+---
+
+## Phase 5 — Architecture cleanup *(now in progress, per user direction)*
+
+Pulled forward — gameplay/balance has stabilised and analysis.md §3 warned this should land before more weapons accumulate. Status:
+
+1. **Promote every gameplay mutation to an Action.** `ShieldAction`, `RepairAction`, `MoveShipAction`, `UseWeaponAction(weapon_id, x, y)`, `BuyAction`, `SellAction`, `RerollShopAction`, `EndTurnAction`, `PlaceChestAction`. Each carries `to_dict`/`from_dict` (already implemented on the base). The benefit: solo loop, AI, and network funnel through `world.apply(action)`. *In progress.*
+2. **Merge solo and multiplayer loops.** Extract `Engine.tick(actions_in) -> events_out` and `InputSource` / `OutputSink` adapters. mp_battle.py and the solo loop become two assemblies of the same parts. (analysis.md §3, #6.) *Blocked on 5.1 landing.*
+3. **Replace StateStack with a phase enum** unless overlay UI lands. (analysis.md #9.)
+4. **Centralise gold/streak awarding** behind a `TileResolved` event. (analysis.md §3.)
+5. **Reset-run helper.** `reset_run(...) -> RunContext` instead of 30 lines of reassignment. (analysis.md #11/#12.)
+6. **N-party server + sea lobby.** Headless server, `SeaPosition`/`LobbyState`, encounter detection, per-player persistence. (analysis.md §4.) *Last — depends on 5.1 + 5.2.*

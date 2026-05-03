@@ -57,6 +57,9 @@ COLORS = {
 COLUMN_LABELS = "ABCDEFGHIJ"
 
 
+# Legacy fallback mapping. Items now declare `image` directly in items.json
+# (see engine/items.py::Item.image); this map only catches old data files
+# during transition.
 ITEM_ICON: dict[str, str] = {
     "standard_shot": "weapon_standard",
     "scatter_shot": "weapon_scatter",
@@ -64,7 +67,6 @@ ITEM_ICON: dict[str, str] = {
     "depth_charge": "weapon_depth",
     "broadside": "weapon_broadside",
     "torpedo_salvo": "weapon_salvo",
-    "sniper": "weapon_sniper",
     "carpet_bomb": "weapon_carpet",
     "sonar_ping": "weapon_sonar",
     "hellfire": "weapon_hellfire",
@@ -81,6 +83,17 @@ ITEM_ICON: dict[str, str] = {
     "villager_repair": "powerup_repair",
     "outpost_scout": "powerup_outpost",
 }
+
+
+def _icon_key_for(item) -> str | None:
+    """Resolve an item's sprite key — prefers `item.image` (new schema),
+    falls back to the legacy ITEM_ICON map."""
+    if item is None:
+        return None
+    img = getattr(item, "image", "") or ""
+    if img:
+        return img
+    return ITEM_ICON.get(item.item_id)
 
 NPC_PORTRAITS = [
     "portrait_commander", "portrait_warlord",
@@ -215,7 +228,21 @@ class BattleRenderer:
         try:
             img = pygame.image.load(path).convert_alpha()
             if size:
-                img = pygame.transform.scale(img, size)
+                tw, th_ = size
+                # Letterbox non-square sources into a square target instead of
+                # stretching — fixes squashed NPC portraits called out in
+                # plan-first.md. Otherwise just scale to the requested size.
+                sw, sh = img.get_size()
+                if tw == th_ and sw != sh and sw > 0 and sh > 0:
+                    scale = min(tw / sw, th_ / sh)
+                    nw = max(1, int(round(sw * scale)))
+                    nh = max(1, int(round(sh * scale)))
+                    scaled = pygame.transform.smoothscale(img, (nw, nh))
+                    canvas = pygame.Surface((tw, th_), pygame.SRCALPHA)
+                    canvas.blit(scaled, ((tw - nw) // 2, (th_ - nh) // 2))
+                    img = canvas
+                else:
+                    img = pygame.transform.scale(img, size)
             self._sprites[key] = img
         except Exception:
             pass
@@ -273,21 +300,27 @@ class BattleRenderer:
                         self._sprites[key_h], -90,
                     )
 
-        # Item icons (small for inventory, large for cards)
-        items_small = (
-            "weapon_napalm", "weapon_sniper", "weapon_standard",
-            "weapon_scatter", "weapon_depth", "weapon_broadside",
-            "weapon_salvo", "weapon_carpet", "weapon_sonar", "weapon_hellfire",
-            "weapon_trebuchet", "weapon_catapult", "weapon_siege_roller", "weapon_warwolf",
-            "powerup_shield_weak", "powerup_shield_medium", "powerup_shield_strong",
-            "powerup_move", "powerup_blessing", "powerup_repair", "powerup_outpost",
-            "currency_gold", "currency_dice",
+        # Item icons — load every PNG in assets/items so new items can be added
+        # by dropping a file in the folder + referencing it via items.json `image`.
+        # Currency/chests/medkit etc. don't need a `_lg` variant; everything
+        # else gets one for shop/reward cards.
+        non_card_keys = {
+            "currency_gold", "currency_dice", "currency_jewel", "currency_jewel2",
             "chest_hidden", "chest_revealed", "medkit", "medkit_large", "ammo_crate",
-        )
-        for item_name in items_small:
-            self._load_sprite(item_name, f"assets/items/{item_name}.png", (28, 28))
-        for item_name in items_small[:21]:  # weapons + powerups, not currency/chests
-            self._load_sprite(f"{item_name}_lg", f"assets/items/{item_name}.png", (64, 64))
+            "slot_empty",
+        }
+        try:
+            item_files = [
+                fn for fn in os.listdir("assets/items")
+                if fn.lower().endswith(".png") and not fn.startswith("slot_frame_")
+            ]
+        except OSError:
+            item_files = []
+        for fn in item_files:
+            key = fn[:-4]  # strip .png
+            self._load_sprite(key, f"assets/items/{fn}", (28, 28))
+            if key not in non_card_keys:
+                self._load_sprite(f"{key}_lg", f"assets/items/{fn}", (64, 64))
 
         # Slot frames + portraits
         for rarity in ("common", "uncommon", "rare", "epic", "legendary"):
@@ -766,7 +799,7 @@ class BattleRenderer:
                 rc = RARITY_COLORS.get(item.rarity.value, th.PANEL_BG)
                 pygame.draw.rect(screen, (rc[0] // 3, rc[1] // 3, rc[2] // 3), rect)
                 pygame.draw.rect(screen, rc, rect, 2)
-            icon_key = ITEM_ICON.get(item.item_id)
+            icon_key = _icon_key_for(item)
             icon = self._sprites.get(icon_key) if icon_key else None
             if icon is not None:
                 pad = max(4, rect.w // 8)
@@ -812,7 +845,7 @@ class BattleRenderer:
         icon_rect = pygame.Rect(inner.x + pad, inner.y + (inner.h - icon_size) // 2,
                                 icon_size, icon_size)
         if selected_item is not None:
-            icon_key = ITEM_ICON.get(selected_item.item_id)
+            icon_key = _icon_key_for(selected_item)
             icon = self._sprites.get(f"{icon_key}_lg") or self._sprites.get(icon_key) if icon_key else None
             if icon is not None:
                 scaled = pygame.transform.smoothscale(icon, (icon_size, icon_size))
@@ -1324,7 +1357,7 @@ class BattleRenderer:
         inner = th.draw_panel(screen, rect, title=item.name.upper(), accent=title_color)
 
         # Icon centered top
-        icon_key = ITEM_ICON.get(item.item_id)
+        icon_key = _icon_key_for(item)
         icon = self._sprites.get(f"{icon_key}_lg") if icon_key else None
         icon_size = 80
         icon_y = inner.y + 12

@@ -5,7 +5,10 @@
       "Bash(python name_assets.py)",
       "Bash(python3:*)",
       "Bash(git add:*)",
-      "Bash(git commit -m 'Initial commit:*)"
+      "Bash(git commit -m 'Initial commit:*)",
+      "Bash(Get-ChildItem -Path \"C:\\\\Users\\\\Sam\\\\Documents\\\\GitHub\\\\battleclankz\" -Force)",
+      "Bash(Select-Object Name, Mode)",
+      "Bash(git *)"
     ]
   }
 }

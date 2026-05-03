@@ -160,6 +160,190 @@ class PlaceShipAction(Action):
 
 @register_action
 @dataclass
+class ShieldAction(Action):
+    """Apply N shield charges to the ship at (x, y) on this entity's own grid.
+
+    Used by the `shield` and `phase_ship` powerup effects (Rusty Plating,
+    Iron Hull, Cursed Barrier, Paladin's Blessing, Ghost Ship).
+    """
+    x: int = 0
+    y: int = 0
+    strength: int = 1
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from entities.components import Fleet
+
+        fleet = world.get_component(self.entity_id, Fleet)
+        if fleet is None:
+            return ActionResult.failure("Entity has no fleet")
+        ship = fleet.grid.get_ship_at(self.x, self.y)
+        if ship is None:
+            return ActionResult.failure("No ship at that tile.")
+        if ship.is_sunk(fleet.grid):
+            return ActionResult.failure(f"{ship.name} is already sunk.")
+        ship.shield += int(self.strength)
+        return ActionResult.success(
+            f"Shield applied to {ship.name} (+{self.strength})",
+            ship_name=ship.name,
+        )
+
+
+@register_action
+@dataclass
+class ShieldAllAction(Action):
+    """Apply +N shield charges to every surviving ship on this entity's grid.
+
+    Used by Barnacle Armor (`shield_all` effect).
+    """
+    strength: int = 1
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from entities.components import Fleet
+
+        fleet = world.get_component(self.entity_id, Fleet)
+        if fleet is None:
+            return ActionResult.failure("Entity has no fleet")
+        applied = 0
+        for ship in fleet.grid.ships:
+            if not ship.is_sunk(fleet.grid):
+                ship.shield += int(self.strength)
+                applied += 1
+        if applied == 0:
+            return ActionResult.failure("No surviving ships to armor.")
+        return ActionResult.success(
+            f"Barnacle Armor: +{self.strength} shield to {applied} ship(s)!",
+            ships_armored=applied,
+        )
+
+
+@register_action
+@dataclass
+class RepairAction(Action):
+    """Patch one damaged segment on the ship at (x, y) on this entity's grid.
+
+    Used by Villager Crew (`repair` effect).
+    """
+    x: int = 0
+    y: int = 0
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.grid import TileState
+        from entities.components import Fleet
+
+        fleet = world.get_component(self.entity_id, Fleet)
+        if fleet is None:
+            return ActionResult.failure("Entity has no fleet")
+        grid = fleet.grid
+        ship = grid.get_ship_at(self.x, self.y)
+        if ship is None:
+            return ActionResult.failure("No ship at that tile.")
+        if ship.is_sunk(grid):
+            return ActionResult.failure(f"{ship.name} is already lost.")
+        for sx, sy in ship.segments:
+            if grid.own[sy][sx] == TileState.HIT:
+                grid.own[sy][sx] = TileState.SHIP
+                return ActionResult.success(
+                    f"Crew patched {ship.name} at ({sx},{sy}).",
+                    ship_name=ship.name, sx=sx, sy=sy,
+                )
+        return ActionResult.failure(f"{ship.name} has no damage to repair.")
+
+
+@register_action
+@dataclass
+class MoveShipAction(Action):
+    """Slide the ship at (x, y) forward (1) or backward (-1) by 2 tiles.
+
+    Used by Full Steam Ahead / Reverse Engines (`move_ship` effect).
+    Requires the ship to be undamaged and the destination clear.
+    """
+    x: int = 0
+    y: int = 0
+    direction: int = 1
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.grid import TileState
+        from entities.components import Fleet
+
+        fleet = world.get_component(self.entity_id, Fleet)
+        if fleet is None:
+            return ActionResult.failure("Entity has no fleet")
+        grid = fleet.grid
+        ship = grid.get_ship_at(self.x, self.y)
+        if ship is None:
+            return ActionResult.failure("No ship at that tile.")
+        if ship.is_sunk(grid):
+            return ActionResult.failure(f"{ship.name} is already sunk.")
+        if any(grid.own[sy][sx] == TileState.HIT for sx, sy in ship.segments):
+            return ActionResult.failure(f"{ship.name} is damaged — cannot move.")
+
+        dx = self.direction * (1 if ship.horizontal else 0) * 2
+        dy = self.direction * (0 if ship.horizontal else 1) * 2
+        old_segments = list(ship.segments)
+        new_segments = [(sx + dx, sy + dy) for sx, sy in old_segments]
+        for sx, sy in new_segments:
+            if not grid.in_bounds(sx, sy):
+                return ActionResult.failure("Not enough room to move.")
+        old_set = set(old_segments)
+        for sx, sy in new_segments:
+            if (sx, sy) in old_set:
+                continue
+            if grid.own[sy][sx] == TileState.SHIP:
+                return ActionResult.failure("Blocked by another ship.")
+
+        for sx, sy in old_segments:
+            grid.own[sy][sx] = TileState.WATER
+        ship.x += dx
+        ship.y += dy
+        for sx, sy in ship.segments:
+            grid.own[sy][sx] = TileState.SHIP
+        return ActionResult.success(
+            f"{ship.name} moved.",
+            ship_name=ship.name,
+        )
+
+
+@register_action
+@dataclass
+class RevealShipAction(Action):
+    """Scan a 5x5 area on the target entity's grid; report ship names found.
+
+    Used by Oracle's Eye (`reveal_ship` effect). Doesn't damage anything —
+    purely informational.
+    """
+    target_id: int = 0
+    x: int = 0
+    y: int = 0
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from entities.components import Fleet
+
+        target_fleet = world.get_component(self.target_id, Fleet)
+        if target_fleet is None:
+            return ActionResult.failure("Target has no fleet")
+        grid = target_fleet.grid
+        found_names: list[str] = []
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                nx, ny = self.x + dx, self.y + dy
+                if not grid.in_bounds(nx, ny):
+                    continue
+                ship = grid.get_ship_at(nx, ny)
+                if ship and ship.name not in found_names:
+                    found_names.append(ship.name)
+        if found_names:
+            return ActionResult.success(
+                f"Oracle reveals: {', '.join(found_names)} nearby!",
+                names=found_names,
+            )
+        return ActionResult.success(
+            "Oracle: nothing in those waters.",
+            names=[],
+        )
+
+
+@register_action
+@dataclass
 class ShootAction(Action):
     """Fire a shot at the opponent's grid."""
     target_id: int = 0  # the entity being shot at
@@ -245,4 +429,201 @@ class ShootAction(Action):
             sunk=sunk_name,
             extra_turn=is_hit,  # hit grants another turn
             chest_found=chest_found,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Weapon use — combines the central shoot + area/chain dispatch in one action
+# ---------------------------------------------------------------------------
+
+@register_action
+@dataclass
+class UseWeaponAction(Action):
+    """Fire `weapon_id` at (x, y). The action wraps a ShootAction (central
+    tile + events) plus the area/chain effect dispatch from
+    `engine/abilities.py`. Result data echoes ShootAction's fields and adds
+    `messages: list[str]` for the area-effect commentary.
+
+    `weapon_id` is the inventory item's `item_id`. ``None`` (or
+    ``"standard_shot"``) means a plain ShootAction with no extra effect.
+    """
+    target_id: int = 0
+    x: int = 0
+    y: int = 0
+    weapon_id: str = ""
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.abilities import dispatch
+        from engine.events import BattleOver
+        from engine.items import get_item_by_id
+        from entities.components import Fleet
+
+        # Step 1 — the central shot.
+        shoot = ShootAction(
+            entity_id=self.entity_id, target_id=self.target_id,
+            x=self.x, y=self.y,
+        )
+        shot = shoot.execute(world, bus)
+        if not shot.succeeded:
+            return shot
+
+        msgs: list[str] = []
+        weapon = None
+        if self.weapon_id and self.weapon_id != "standard_shot":
+            weapon = get_item_by_id(self.weapon_id)
+
+        # Step 2 — extra effect, only on a real (not shielded) shot.
+        was_shielded = bool(shot.data.get("shielded", False))
+        if weapon is not None and not was_shielded:
+            target_fleet = world.get_component(self.target_id, Fleet)
+            shooter_fleet = world.get_component(self.entity_id, Fleet)
+            msgs = dispatch(
+                weapon.effect,
+                bool(shot.data.get("hit", False)),
+                target_fleet.grid, shooter_fleet.grid,
+                self.x, self.y,
+                bus, self.entity_id, self.target_id,
+                weapon=weapon,
+            )
+            # Re-check victory after area weapons.
+            if target_fleet.grid.all_ships_sunk():
+                bus.emit(BattleOver(
+                    winner_id=self.entity_id,
+                    loser_id=self.target_id,
+                ))
+
+        data = dict(shot.data)
+        data["messages"] = msgs
+        return ActionResult.success(shot.message, **data)
+
+
+# ---------------------------------------------------------------------------
+# Shop / economy actions
+# ---------------------------------------------------------------------------
+#
+# These mutate the player's inventory and currency resources rather than any
+# component on the player entity. `entity_id` still identifies the player so
+# the same envelope works once we have multiplayer shops.
+
+@register_action
+@dataclass
+class BuyAction(Action):
+    """Spend gold to add `shop_items[shop_index]` into the player's inventory.
+
+    Server-authoritative shape: when MP shops land, the host validates the
+    price/inventory state before mutating, then broadcasts the resulting
+    inventory delta to the buyer.
+    """
+    shop_index: int = 0
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.items import get_shop_price
+
+        shop = world.get_resource("shop_items") or []
+        inventory = world.get_resource("player_inventory")
+        currency = world.get_resource("player_currency")
+        if shop is None or inventory is None or currency is None:
+            return ActionResult.failure("Shop state missing")
+        if not (0 <= self.shop_index < len(shop)):
+            return ActionResult.failure("Invalid shop slot")
+        item = shop[self.shop_index]
+        price = get_shop_price(item)
+        if currency.gold < price:
+            return ActionResult.failure("Not enough gold!")
+        if not inventory.has_empty_slot():
+            return ActionResult.failure("Inventory full!")
+        currency.gold -= price
+        inventory.add_item(item)
+        shop.pop(self.shop_index)
+        return ActionResult.success(
+            f"Bought {item.name} for {price}g",
+            item_id=item.item_id, price=price,
+        )
+
+
+@register_action
+@dataclass
+class SellAction(Action):
+    """Sell the inventory item in `slot_index` for half its shop price."""
+    slot_index: int = 0
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.items import get_shop_price
+
+        inventory = world.get_resource("player_inventory")
+        currency = world.get_resource("player_currency")
+        if inventory is None or currency is None:
+            return ActionResult.failure("Player state missing")
+        if not (0 <= self.slot_index < len(inventory.slots)):
+            return ActionResult.failure("Invalid inventory slot")
+        item = inventory.slots[self.slot_index]
+        if item is None:
+            return ActionResult.failure("Empty slot")
+        sale_price = max(1, get_shop_price(item) // 2)
+        currency.gold += sale_price
+        inventory.remove_at(self.slot_index)
+        return ActionResult.success(
+            f"Sold {item.name} for {sale_price}g",
+            item_id=item.item_id, sale_price=sale_price,
+        )
+
+
+@register_action
+@dataclass
+class RerollShopAction(Action):
+    """Spend one liar's-die to roll a new shop inventory."""
+    count: int = 4  # how many slots to roll
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.items import get_shop_items
+
+        currency = world.get_resource("player_currency")
+        if currency is None:
+            return ActionResult.failure("Player state missing")
+        if currency.liars_dice <= 0:
+            return ActionResult.failure("No liar's dice to spend")
+        currency.liars_dice -= 1
+        new_shop = get_shop_items(int(self.count))
+        world.set_resource("shop_items", new_shop)
+        return ActionResult.success(
+            "Shop refreshed! (-1 die)",
+            shop_size=len(new_shop),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Turn / setup actions
+# ---------------------------------------------------------------------------
+
+@register_action
+@dataclass
+class EndTurnAction(Action):
+    """Pass control to the next player. Today this is a hint flag the
+    main loop reads via `result.data["passed"]`; the loop is still
+    responsible for advancing turn state. Once 5.2 lands and the loop
+    becomes ``Engine.tick(actions) -> events``, this Action will own the
+    turn flip directly via a TurnAdvanced event.
+    """
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        return ActionResult.success("Turn passed.", passed=True)
+
+
+@register_action
+@dataclass
+class PlaceChestAction(Action):
+    """Spawn hidden chests on this entity's grid (uses the chest config in
+    data/chests.json for `max_per_board`)."""
+    count: int = 0  # 0 → use default from chests.json
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from entities.components import Fleet
+
+        fleet = world.get_component(self.entity_id, Fleet)
+        if fleet is None:
+            return ActionResult.failure("Entity has no fleet")
+        spawned = fleet.grid.spawn_chests(self.count or None)
+        return ActionResult.success(
+            f"Spawned {len(spawned)} chest(s).",
+            count=len(spawned),
         )

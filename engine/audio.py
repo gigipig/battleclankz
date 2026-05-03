@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import os
+import random
 import pygame
+
+
+# Pygame user-event id reserved for "current music track ended" — used by the
+# main loop to advance battle-music rotation without polling.
+MUSIC_END_EVENT = pygame.USEREVENT + 1
 
 
 class AudioManager:
@@ -20,8 +26,16 @@ class AudioManager:
             self.enabled = False
         self._sounds: dict[str, pygame.mixer.Sound] = {}
         self._current_music: str = ""
+        self._battle_playlist: list[str] = []
+        self._battle_last: str = ""
+        self._in_battle_rotation: bool = False
         self.sfx_volume = 0.7
         self.music_volume = 0.5
+        if self.enabled:
+            try:
+                pygame.mixer.music.set_endevent(MUSIC_END_EVENT)
+            except pygame.error:
+                pass
 
     # ------------------------------------------------------------------
     # Sound effects
@@ -35,7 +49,7 @@ class AudioManager:
             snd.set_volume(self.sfx_volume)
             self._sounds[key] = snd
         except Exception:
-            pass  # silently skip missing/broken audio
+            pass
 
     def play(self, key: str) -> None:
         if not self.enabled:
@@ -55,12 +69,13 @@ class AudioManager:
         if not self.enabled or not os.path.exists(path):
             return
         if self._current_music == path:
-            return  # already playing
+            return
         try:
             pygame.mixer.music.load(path)
             pygame.mixer.music.set_volume(self.music_volume)
             pygame.mixer.music.play(loops, fade_ms=fade_ms)
             self._current_music = path
+            self._in_battle_rotation = False
         except Exception:
             pass
 
@@ -72,6 +87,51 @@ class AudioManager:
         except pygame.error:
             pass
         self._current_music = ""
+        self._in_battle_rotation = False
+
+    # ------------------------------------------------------------------
+    # Battle music rotation
+    # ------------------------------------------------------------------
+
+    def set_battle_playlist(self, paths: list[str]) -> None:
+        """Register the pool of battle-music tracks (filtered to existing files)."""
+        self._battle_playlist = [p for p in paths if os.path.exists(p)]
+
+    def play_battle_music(self) -> None:
+        """Pick a random battle track (avoiding the immediately-previous one)
+        and play it once. The main loop should call `advance_battle_music()`
+        when MUSIC_END_EVENT fires to chain into the next track."""
+        if not self.enabled or not self._battle_playlist:
+            return
+        choices = [p for p in self._battle_playlist if p != self._battle_last]
+        if not choices:
+            choices = list(self._battle_playlist)
+        track = random.choice(choices)
+        self._battle_last = track
+        try:
+            pygame.mixer.music.load(track)
+            pygame.mixer.music.set_volume(self.music_volume)
+            pygame.mixer.music.play(loops=0)
+            self._current_music = track
+            self._in_battle_rotation = True
+        except Exception:
+            pass
+
+    def advance_battle_music(self) -> None:
+        """Called by the main loop when the previous track finishes."""
+        if self._in_battle_rotation:
+            self.play_battle_music()
+
+
+def _list_battle_tracks() -> list[str]:
+    folder = "assets/music/battle"
+    if not os.path.isdir(folder):
+        return []
+    out = []
+    for fn in sorted(os.listdir(folder)):
+        if fn.lower().endswith((".mp3", ".ogg", ".wav")):
+            out.append(os.path.join(folder, fn))
+    return out
 
 
 def load_all_audio() -> AudioManager:
@@ -99,8 +159,17 @@ def load_all_audio() -> AudioManager:
         "siege_destroy": "assets/sfx/siege_destroy.wav",
         "repair": "assets/sfx/repair.wav",
         "warwolf": "assets/sfx/warwolf.wav",
+        # Newly imported from assets/newsounds.
+        "cannon": "assets/sfx/cannon.mp3",
+        "cannon2": "assets/sfx/cannon2.mp3",
+        "cannon3": "assets/sfx/cannon3.mp3",
+        "shrine": "assets/sfx/shrine2.wav",
+        "shrine_alt": "assets/sfx/shrine3.wav",
+        "whoosh": "assets/sfx/acceleration.wav",
     }
     for key, path in sfx_map.items():
         audio.load_sound(key, path)
+
+    audio.set_battle_playlist(_list_battle_tracks())
 
     return audio
