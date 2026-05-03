@@ -41,7 +41,8 @@ import pygame
 from engine import data_loader
 from engine.actions import (
     PlaceShipAction, PlaceChestAction, BuyAction, SellAction,
-    RerollShopAction, UseWeaponAction,
+    RerollShopAction, UseWeaponAction, ShootAction, ShieldAction,
+    ShieldAllAction, RepairAction, MoveShipAction, RevealShipAction,
 )
 from engine.audio import load_all_audio, MUSIC_END_EVENT
 from engine.battle_renderer import BattleRenderer
@@ -496,6 +497,10 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
     awaiting_result = False
     pending_shot: Optional[tuple[int, int]] = None
     enemy_ships_left = sum(1 for _ in templates)
+    # Inventory selection — None means "standard shot." Mirrors solo's
+    # `selected_weapon`. Powerups apply locally; weapons / reveal-ship
+    # cross the wire as Actions.
+    selected_weapon = None
 
     fleet = engine.world.get_component(local_id, Fleet)
     inventory = engine.world.get_component(local_id, Inventory)
@@ -518,17 +523,28 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
 
         for kind, payload in peer.drain():
             if kind == protocol.KIND_ACTION:
-                # Opponent fired at us. Apply locally → events fire on
+                # Opponent fired at us (or used a wire-targeted powerup
+                # like Oracle's Eye). Apply locally → events fire on
                 # our bus (audio/renderer/grid state) → bundle the
                 # captured events back as a RESULT so the shooter can
                 # update their tracking + decide whose turn is next.
                 action = protocol.parse_action(payload)
                 result, events = engine.apply(action)
-                next_turn = (
-                    opponent_id
-                    if result.succeeded and result.data.get("extra_turn")
-                    else local_id
-                )
+                # Turn flow:
+                #   - failure (rejected shot) → sender retries, keeps turn
+                #   - shot hit (extra_turn)   → shooter keeps turn
+                #   - shot miss               → target gets the turn
+                #   - non-shoot action (reveal, etc.) → sender keeps turn
+                if not result.succeeded:
+                    next_turn = action.entity_id
+                elif isinstance(action, (UseWeaponAction, ShootAction)):
+                    next_turn = (
+                        action.entity_id
+                        if result.data.get("extra_turn")
+                        else getattr(action, "target_id", action.entity_id)
+                    )
+                else:
+                    next_turn = action.entity_id
                 # Suppress mirror MissesCleared when forwarding — the
                 # receiver computes mirror semantics from the primary
                 # emission (entity_id == actor) and the mirror would
@@ -567,15 +583,27 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
                         continue
                     replay_remote_event(e)
                 next_turn = int(payload.get("next_turn", local_id))
-                if next_turn != -1:  # -1 = informational push, not a turn flip
+                msg = payload.get("message", "")
+                succeeded = payload.get("succeeded", True)
+                # next_turn == -1 is the informational-push convention
+                # used when the sender broadcasts local powerup events
+                # (e.g. RepairAction's MissesCleared). Don't flip turn
+                # or clear awaiting_result on those.
+                if next_turn != -1:
                     state["my_turn"] = (next_turn == local_id)
-                if not payload.get("succeeded", True):
-                    renderer.add_message(
-                        f"Shot rejected: {payload.get('message', '')}",
-                        (200, 150, 50),
+                    awaiting_result = False
+                    pending_shot = None
+                if msg:
+                    color = (
+                        (200, 150, 50) if not succeeded
+                        # Reveal-style results are worth surfacing too,
+                        # not just rejections — solo's Oracle line.
+                        else (180, 200, 255)
                     )
-                awaiting_result = False
-                pending_shot = None
+                    renderer.add_message(
+                        f"Shot rejected: {msg}" if not succeeded else msg,
+                        color,
+                    )
 
             elif kind == protocol.KIND_BYE:
                 return None
@@ -593,26 +621,196 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
         sunk_count = state.get("stats", {}).get("sunk", 0)
         enemy_ships_left = max(0, len(templates) - sunk_count)
 
-        # --- Local input — only on our turn, only if not waiting on a result ---
-        shot_coord: Optional[tuple[int, int]] = None
+        # --- Local input ---
+        # Selection (1-8, Q, click inventory/powerup slot) is allowed
+        # any time so the player can plan during the opponent's turn.
+        # Actually USING the item (clicking a grid) only fires on our
+        # turn and when not waiting on a peer result.
+        enemy_click: Optional[tuple[int, int]] = None
+        own_click: Optional[tuple[int, int]] = None
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return None
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                return None
-            if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
-                    and state["my_turn"] and not awaiting_result):
-                gc = renderer.screen_to_grid(event.pos[0], event.pos[1], "top")
-                if gc is not None and grid.tracking[gc[1]][gc[0]] == TileState.UNKNOWN:
-                    shot_coord = gc
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    return None
+                # 1-8 → select inventory slot
+                if pygame.K_1 <= event.key <= pygame.K_8:
+                    idx = event.key - pygame.K_1
+                    if (inventory is not None and idx < len(inventory.slots)
+                            and inventory.slots[idx] is not None):
+                        selected_weapon = inventory.slots[idx]
+                        renderer.add_message(
+                            f"Selected: {selected_weapon.name}",
+                            selected_weapon.color,
+                        )
+                elif event.key == pygame.K_q:
+                    if selected_weapon is not None:
+                        renderer.add_message(
+                            "Selected: Standard Shot", (150, 180, 210),
+                        )
+                    selected_weapon = None
+            elif (event.type == pygame.MOUSEBUTTONDOWN
+                    and event.button == 1):
+                # Inventory grid click → select
+                iidx = renderer.inventory_slot_at(event.pos[0], event.pos[1])
+                if iidx is not None and inventory is not None:
+                    if (iidx < len(inventory.slots)
+                            and inventory.slots[iidx] is not None):
+                        selected_weapon = inventory.slots[iidx]
+                        renderer.add_message(
+                            f"Selected: {selected_weapon.name}",
+                            selected_weapon.color,
+                        )
+                    continue
+                # Powerup strip click → select (filtered powerup-only)
+                pidx = renderer.powerup_slot_at(event.pos[0], event.pos[1])
+                if pidx is not None and inventory is not None:
+                    powerups = [
+                        s for s in inventory.slots
+                        if s is not None and not s.is_weapon
+                    ]
+                    if pidx < len(powerups):
+                        selected_weapon = powerups[pidx]
+                        renderer.add_message(
+                            f"Selected: {selected_weapon.name}",
+                            selected_weapon.color,
+                        )
+                    continue
+                # Grid clicks — gated on turn + not awaiting
+                if not state["my_turn"] or awaiting_result:
+                    continue
+                gc_top = renderer.screen_to_grid(
+                    event.pos[0], event.pos[1], "top",
+                )
+                if gc_top is not None:
+                    if grid.tracking[gc_top[1]][gc_top[0]] == TileState.UNKNOWN:
+                        enemy_click = gc_top
+                    continue
+                gc_bot = renderer.screen_to_grid(
+                    event.pos[0], event.pos[1], "bottom",
+                )
+                if gc_bot is not None:
+                    own_click = gc_bot
 
-        if shot_coord is not None:
-            px, py = shot_coord
-            audio.play("cannon")
-            renderer.start_player_shot(None, px, py)
+        # --- Powerup on own grid (Shield / ShieldAll / Repair / Move) ---
+        # Applied locally; emitted events get broadcast as informational
+        # pushes (next_turn=-1) so the opponent's tracking grid stays in
+        # sync (MissesCleared from repair/move).
+        if (own_click is not None and selected_weapon is not None
+                and not selected_weapon.is_weapon
+                and selected_weapon.effect != "reveal_ship"
+                and state["my_turn"]):
+            cx, cy = own_click
+            eff = selected_weapon.effect
+            sub_action = None
+            sfx = None
+            if eff in ("shield", "phase_ship"):
+                sub_action = ShieldAction(
+                    entity_id=local_id, x=cx, y=cy,
+                    strength=int(selected_weapon.extra.get("strength", 1)),
+                )
+                sfx = "shield_absorb"
+            elif eff == "shield_all":
+                sub_action = ShieldAllAction(
+                    entity_id=local_id,
+                    strength=int(selected_weapon.extra.get("strength", 1)),
+                )
+                sfx = "shield_absorb"
+            elif eff == "repair":
+                sub_action = RepairAction(entity_id=local_id, x=cx, y=cy)
+                sfx = "repair"
+            elif eff == "move_ship":
+                sub_action = MoveShipAction(
+                    entity_id=local_id, x=cx, y=cy,
+                    direction=int(selected_weapon.extra.get("direction", 1)),
+                )
+                sfx = "item_pickup"
+            if sub_action is not None:
+                ar, sub_events = engine.apply(sub_action)
+                renderer.add_message(ar.message, (200, 180, 80))
+                if ar.succeeded:
+                    if sfx:
+                        audio.play(sfx)
+                    if eff in ("shield", "phase_ship", "repair"):
+                        renderer.spawn_effect(
+                            "chest_open", cx, cy, "bottom", 400,
+                        )
+                    if inventory is not None:
+                        inventory.consume(selected_weapon)
+                        if selected_weapon.uses == 0:
+                            selected_weapon = None
+                    # Forward events so opponent's tracking grid mirrors
+                    # the move/repair (suppress the local mirror — see
+                    # the docstring on _broadcast_local_emits's deletion).
+                    from engine.events import event_to_dict
+                    wire = [
+                        e for e in sub_events
+                        if not (isinstance(e, MissesCleared)
+                                and e.entity_id != local_id)
+                    ]
+                    if wire:
+                        peer.send(protocol.KIND_RESULT, {
+                            "events": [event_to_dict(e) for e in wire],
+                            "next_turn": -1,
+                            "message": "",
+                            "succeeded": True,
+                        })
+            elif eff != "reveal_ship":
+                renderer.add_message(
+                    f"{selected_weapon.name} can't target the fleet.",
+                    (200, 180, 80),
+                )
+
+        # --- Reveal-style powerup on enemy grid ---
+        if (enemy_click is not None and selected_weapon is not None
+                and not selected_weapon.is_weapon
+                and selected_weapon.effect == "reveal_ship"):
+            px, py = enemy_click
+            action = RevealShipAction(
+                entity_id=local_id, target_id=opponent_id, x=px, y=py,
+            )
+            if peer.send(protocol.KIND_ACTION, action.to_dict()):
+                awaiting_result = True
+                renderer.add_message(
+                    f"Oracle scans {chr(65 + px)}{py + 1}...",
+                    (220, 220, 230),
+                )
+                if inventory is not None:
+                    inventory.consume(selected_weapon)
+                    if selected_weapon.uses == 0:
+                        selected_weapon = None
+            enemy_click = None  # consumed
+
+        # --- Guard: non-reveal powerup on enemy grid → warn, don't fire ---
+        if (enemy_click is not None and selected_weapon is not None
+                and not selected_weapon.is_weapon):
+            renderer.add_message(
+                f"{selected_weapon.name} can't fire — press Q to clear it first.",
+                (200, 180, 80),
+            )
+            enemy_click = None
+
+        # --- Weapon (or no selection = standard shot) on enemy grid ---
+        if enemy_click is not None:
+            px, py = enemy_click
+            weapon_id = (
+                selected_weapon.item_id
+                if (selected_weapon and selected_weapon.is_weapon)
+                else "standard_shot"
+            )
+            if (selected_weapon and selected_weapon.is_weapon
+                    and selected_weapon.sound):
+                audio.play(selected_weapon.sound)
+            else:
+                audio.play("cannon")
+            if hasattr(renderer, "start_weapon_splash"):
+                renderer.start_weapon_splash(selected_weapon, "top")
+            if hasattr(renderer, "start_player_shot"):
+                renderer.start_player_shot(None, px, py)
             action = UseWeaponAction(
                 entity_id=local_id, target_id=opponent_id,
-                x=px, y=py, weapon_id="standard_shot",
+                x=px, y=py, weapon_id=weapon_id,
             )
             if peer.send(protocol.KIND_ACTION, action.to_dict()):
                 awaiting_result = True
@@ -621,9 +819,26 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
                     f"You fire at {chr(65 + px)}{py + 1}...",
                     (220, 220, 230),
                 )
+                # Consume the weapon up-front (matches solo: even a
+                # shielded shot uses up the charge). standard_shot has
+                # uses=-1 (infinite) so consume returns True but
+                # doesn't reduce the count.
+                if (selected_weapon and selected_weapon.is_weapon
+                        and selected_weapon.is_consumable
+                        and selected_weapon.effect != "single_shot"
+                        and inventory is not None):
+                    inventory.consume(selected_weapon)
+                    if selected_weapon.uses == 0:
+                        selected_weapon = None
             else:
                 renderer.add_message("Send failed.", (230, 80, 80))
 
+        # `awaiting_target` flag dims the cursor while a non-weapon
+        # powerup is active (matches solo). Renderer reads this hint to
+        # show the "click your fleet" prompt instead of the crosshair.
+        awaiting_target = (
+            selected_weapon is not None and not selected_weapon.is_weapon
+        )
         renderer.render_battle(
             screen, grid, cursor,
             state["my_turn"] and not awaiting_result,
@@ -631,9 +846,9 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
             enemy_ships_left,
             inventory=inventory,
             currency=currency,
-            selected_item=None,
+            selected_item=selected_weapon,
             mouse_pos=(mx, my),
-            awaiting_target=False,
+            awaiting_target=awaiting_target,
         )
 
     return state["i_won"]

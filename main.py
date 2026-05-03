@@ -13,10 +13,10 @@ import pygame
 from engine.ecs import World
 from engine.events import EventBus, ShotFired, BattleOver, ChestRevealed, MissesCleared
 from engine.game_state import StateStack, State
-from engine.grid import BattleGrid, TileState, load_ship_templates
+from engine.grid import BattleGrid, load_ship_templates
 from engine.battle_renderer import BattleRenderer
 from engine.actions import (
-    PlaceShipAction, ShootAction, ActionResult,
+    PlaceShipAction,
     ShieldAction, ShieldAllAction, RepairAction, MoveShipAction, RevealShipAction,
     BuyAction, SellAction, RerollShopAction, EndTurnAction, PlaceChestAction,
     UseWeaponAction,
@@ -24,8 +24,8 @@ from engine.actions import (
 from engine.ai import AIState, ai_pick_shot, ai_update_after_shot
 from engine.items import (
     load_item_catalog, Inventory, Currency, Item, INVENTORY_SIZE,
-    get_weighted_random_item, get_shop_items, get_shop_price, get_item_by_id,
-    roll_chest_loot, RARITY_COLORS,
+    get_weighted_random_item, get_shop_items,
+    roll_chest_loot,
 )
 from engine import data_loader
 from engine.audio import load_all_audio
