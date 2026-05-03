@@ -426,6 +426,7 @@ class ShootAction(Action):
                 x=self.x, y=self.y,
                 hit=False,
                 sunk_ship="",
+                length=0,
             ))
             return ActionResult.success(
                 "Miss!",
@@ -441,6 +442,7 @@ class ShootAction(Action):
 
         is_hit = result == TileState.HIT
         sunk_name = sunk_ship.name if sunk_ship else ""
+        sunk_length = sunk_ship.length if sunk_ship else 0
 
         bus.emit(ShotFired(
             shooter_id=self.entity_id,
@@ -448,6 +450,7 @@ class ShootAction(Action):
             x=self.x, y=self.y,
             hit=is_hit,
             sunk_ship=sunk_name,
+            length=sunk_length,
         ))
 
         # Chest found
@@ -464,12 +467,19 @@ class ShootAction(Action):
                 loser_id=self.target_id,
             ))
 
+        # `shielded=False` is set explicitly (not omitted) so callers
+        # can do `result.data["shielded"]` without a defensive `.get(...)`.
+        # Important for MP / server-auth: the wire layer serializes
+        # data exactly, and downstream consumers shouldn't have to know
+        # which fields might or might not be present.
         return ActionResult.success(
             "Hit!" if is_hit else "Miss!",
             hit=is_hit,
             sunk=sunk_name,
+            length=sunk_length,
             extra_turn=is_hit,  # hit grants another turn
             chest_found=chest_found,
+            shielded=False,
         )
 
 

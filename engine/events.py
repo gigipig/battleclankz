@@ -212,6 +212,11 @@ class ShotFired(Event):
     y: int = 0
     hit: bool = False
     sunk_ship: str = ""  # ship name if sunk, empty otherwise
+    # Length of `sunk_ship` (0 when not a sink). Lets receivers compute
+    # gold via GOLD_PER_SINK[length] without needing the target's full
+    # fleet metadata — important for MP / server-auth where the shooter
+    # doesn't have authoritative access to the target's ship lengths.
+    length: int = 0
 
 
 @register_event
@@ -243,6 +248,23 @@ class PowerupUsed(Event):
 class BattleOver(Event):
     winner_id: int = 0
     loser_id: int = 0
+
+
+@register_event
+@dataclass
+class PhaseChanged(Event):
+    """Server signals a session-wide phase transition.
+
+    Phases match the solo state machine: ``"placement"``, ``"battle"``,
+    ``"rewards"``, ``"shop"``, ``"match_over"``. Clients subscribe to
+    drive music transitions, render-state swaps, and per-phase UI
+    (e.g. show the shop screen). For ``"match_over"``, ``winner_id``
+    identifies who won; zero on draw / pre-match.
+
+    The server is the only emitter — clients should never publish this.
+    """
+    phase: str = ""
+    winner_id: int = 0
 
 
 @register_event

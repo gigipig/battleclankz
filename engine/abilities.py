@@ -47,12 +47,14 @@ def _fire_at_tile(
     shooter_grid.tracking[y][x] = result
     is_hit = result == TileState.HIT
     sunk_name = sunk.name if sunk else ""
+    sunk_length = sunk.length if sunk else 0
     bus.emit(ShotFired(
         shooter_id=shooter_id,
         target_id=target_id,
         x=x, y=y,
         hit=is_hit,
         sunk_ship=sunk_name,
+        length=sunk_length,
     ))
     if chest_found:
         bus.emit(ChestRevealed(shooter_id=shooter_id, x=x, y=y))
