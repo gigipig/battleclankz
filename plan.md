@@ -263,13 +263,50 @@ Anything risky (the MP shop sync in 3.4, the retreat-into-hit-tiles rules in 3.3
 
 ---
 
-## Phase 5 — Architecture cleanup *(now in progress, per user direction)*
+## Phase 5 — Architecture cleanup
 
-Pulled forward — gameplay/balance has stabilised and analysis.md §3 warned this should land before more weapons accumulate. Status:
+Mostly landed. What's left is polish — bank for later, return only when iteration on shared mechanics actually starts hurting.
 
-1. **Promote every gameplay mutation to an Action.** `ShieldAction`, `RepairAction`, `MoveShipAction`, `UseWeaponAction(weapon_id, x, y)`, `BuyAction`, `SellAction`, `RerollShopAction`, `EndTurnAction`, `PlaceChestAction`. Each carries `to_dict`/`from_dict` (already implemented on the base). The benefit: solo loop, AI, and network funnel through `world.apply(action)`. *In progress.*
-2. **Merge solo and multiplayer loops.** Extract `Engine.tick(actions_in) -> events_out` and `InputSource` / `OutputSink` adapters. mp_battle.py and the solo loop become two assemblies of the same parts. (analysis.md §3, #6.) *Blocked on 5.1 landing.*
-3. **Replace StateStack with a phase enum** unless overlay UI lands. (analysis.md #9.)
-4. **Centralise gold/streak awarding** behind a `TileResolved` event. (analysis.md §3.)
-5. **Reset-run helper.** `reset_run(...) -> RunContext` instead of 30 lines of reassignment. (analysis.md #11/#12.)
-6. **N-party server + sea lobby.** Headless server, `SeaPosition`/`LobbyState`, encounter detection, per-player persistence. (analysis.md §4.) *Last — depends on 5.1 + 5.2.*
+**Done:**
+1. ~~Promote every gameplay mutation to an Action.~~ ✅ All twelve action classes shipped (`engine/actions.py`); all serialize via `to_dict`/`from_dict`.
+2. ~~Merge solo and multiplayer loops via an Engine seam.~~ Partial: `engine/engine.py` exists (`World + EventBus + apply(action) → (result, events)`); `mp_battle.py` runs on it; wire protocol unified to `KIND_ACTION`/`KIND_RESULT` (PROTOCOL_VERSION=2). Audio + shop now work in MP. Solo still calls `action.execute(world, bus)` directly — byte-equivalent, so deferred until there's a reason to converge.
+
+**Deferred — only do if/when needed:**
+
+3. **Shared event-handler module.** *(Highest of the remaining; only one with real teeth.)* `on_shot`/`on_chest`/`on_battle_over`/`on_misses_cleared` are copy-pasted between `main.py` and `mp_battle.py`. They will drift the first time gold rules, streak math, or audio cues change in only one place. Extract to `engine/handlers.py`; both modes subscribe.
+4. **MP items/powerups in battle.** The Action layer already handles `UseWeaponAction(weapon_id=...)`, `ShieldAction`, `MoveShipAction`, `RepairAction` — but `mp_battle.py` only fires `standard_shot`. UI wiring (inventory selection, target prompt) is the only missing piece. Bigger gameplay impact than any of the items below.
+
+**Deferred — skip indefinitely unless a concrete need arises:**
+
+5. ~~Solo onto Engine (5.2 part B).~~ Mechanical refactor with zero functional benefit until #3 is done.
+6. ~~Replace StateStack with a phase enum.~~ Pure cleanup. Skip unless overlay UI changes the constraint.
+7. ~~Centralise gold/streak behind `TileResolved`.~~ Bundle with #3 if/when extracting handlers.
+8. ~~`reset_run(...) -> RunContext` helper.~~ Pure cleanup; not blocking anything.
+9. ~~N-party server + sea lobby.~~ Big new feature. Only revisit if the product direction shifts to >2 players or persistent runs.
+
+---
+
+## Side notes — later ideas
+
+### Weapon-fire splash animation + gun assets on ships
+
+We have a large untapped pool of modern/sci-fi gun sprites in `Assets-Named/`
+(~41 files: ak74, minigun, flaregun, atomicminigun, scopedfuturerifle, etc.)
+plus 170 unsorted in `Assets-Unique/`. Two ways to put them on screen:
+
+1. **Fire-cue splash overlay.** When any weapon resolves, briefly show a large
+   centered animation of that weapon's icon — slide-in + scale + fade
+   (~400ms), centered over the active grid panel, above the tile VFX. Driven
+   by `Item.image` (or a new `image_splash` field if we want a separate
+   high-res sprite). Renderer-only (`engine/battle_renderer.py`), no engine
+   touch. Feels great as feedback for big shots; turns weapon icons into the
+   star of the moment instead of a tiny inventory thumbnail.
+2. **Guns on ships.** Either decorate placed ships with a small gun sprite
+   per segment, or swap out the ship sprite entirely for a "ship + mounted
+   weapon" composite when a strong weapon is equipped. Cheaper variant: only
+   show the gun overlay on the segment that fires this turn. Needs a per-ship
+   anchor offset, otherwise ~free.
+
+Either feature is decoupled from the MP / Action refactor — schedule after
+Phase 1 visual redesign lands so the splash animation can use the new theme
+and panel chrome.

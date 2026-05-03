@@ -1,0 +1,212 @@
+[
+  {
+    "ts": "2026-05-04T02:02:57",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/acceleration.wav",
+    "to": "/home/nick/repos/battleships/assets/sfx/ghoul.wav"
+  },
+  {
+    "ts": "2026-05-04T02:03:31",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/cannon.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/single-shot.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:03:40",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/cannon2.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/scifi-launch-cannon.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:03:47",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/cannon3.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/musket-cannon.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:03:53",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/chest_open.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/space-blob-open.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:04:00",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/chest_reveal.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/space-phazer-annoying.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:04:09",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/damage_hit.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/small-explosion-or-shot.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:04:16",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/damage_hit_boom.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/deep-explosion.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:04:21",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/damage_hit_deep_minor.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/damage-hit-deep.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:04:29",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/damage_hit_huge_explosion.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/damage-hit-huge-explosion.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:04:38",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/damage_hit_ship_tearing.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/brutal-ship-hit-splinter-great.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:04:46",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/defeat.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/space-loss-debuff.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:04:54",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/freesound_community-wilhelm-splash-14579.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/whilhelm-splash-scream.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:05:00",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/gold_collect.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/gold-item-buff.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:05:05",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/hit.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/invaders-damage.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:05:11",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/item_pickup.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/scifi-pickup.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:05:18",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/miss_splash.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/scifi-wave.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:05:28",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/napalm_spread.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/fire-napalm-burst.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:05:34",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/repair.wav",
+    "to": "/home/nick/repos/battleships/assets/sfx/wood-smack-micro.wav"
+  },
+  {
+    "ts": "2026-05-04T02:05:41",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/shield_absorb.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/blob-bound.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:05:47",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/ship_sunk.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/scifi-deconstruct.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:05:55",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/shop_buy.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/scifi-blur.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:06:02",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/shop_reroll.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/mystical-magic.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:06:06",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/shot_fire.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/scifi-shot.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:06:11",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/shrine2.wav",
+    "to": "/home/nick/repos/battleships/assets/sfx/enshrine.wav"
+  },
+  {
+    "ts": "2026-05-04T02:06:16",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/shrine3.wav",
+    "to": "/home/nick/repos/battleships/assets/sfx/empower2.wav"
+  },
+  {
+    "ts": "2026-05-04T02:06:24",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/siege_destroy.wav",
+    "to": "/home/nick/repos/battleships/assets/sfx/seige-destruct.wav"
+  },
+  {
+    "ts": "2026-05-04T02:06:27",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/siege_fire.wav",
+    "to": "/home/nick/repos/battleships/assets/sfx/throw.wav"
+  },
+  {
+    "ts": "2026-05-04T02:06:29",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/splash2.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/spash2.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:06:32",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/splash3.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/splash3_1.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:06:34",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/splash4.mp3",
+    "to": "/home/nick/repos/battleships/assets/sfx/splash4_1.mp3"
+  },
+  {
+    "ts": "2026-05-04T02:06:39",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/ui_click.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/weird-beep.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:06:44",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/ui_hover.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/weird-pop.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:06:58",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/victory.ogg",
+    "to": "/home/nick/repos/battleships/assets/sfx/level-nice-sound-good.ogg"
+  },
+  {
+    "ts": "2026-05-04T02:07:09",
+    "action": "rename_in_place",
+    "from": "/home/nick/repos/battleships/assets/sfx/warwolf.wav",
+    "to": "/home/nick/repos/battleships/assets/sfx/horseman-grunt.wav"
+  }
+]
