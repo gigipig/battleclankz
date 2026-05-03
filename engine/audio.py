@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import random
+import threading
 import pygame
 
 
@@ -60,6 +61,21 @@ class AudioManager:
                 snd.play()
             except pygame.error:
                 pass
+
+    def play_delayed(self, key: str, delay_ms: int) -> None:
+        if not self.enabled:
+            return
+        snd = self._sounds.get(key)
+        if not snd:
+            return
+        def _fire():
+            try:
+                snd.play()
+            except pygame.error:
+                pass
+        t = threading.Timer(delay_ms / 1000.0, _fire)
+        t.daemon = True
+        t.start()
 
     # ------------------------------------------------------------------
     # Music

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import pygame
 
 from engine.grid import GRID_SIZE
+from engine import irl_layout
 
 
 # Sizing constants — tuned to keep the design-template proportions.
@@ -63,9 +64,14 @@ class Layout:
     button_retreat: pygame.Rect
     button_options: pygame.Rect
 
+    # IRL backdrop geometry (None when the photo background is disabled).
+    irl: "irl_layout.IrlGeometry | None" = None
+
 
 def compute_layout(win_w: int, win_h: int) -> Layout:
     """Compute the full battle-screen layout for the given viewport size."""
+    if irl_layout.ENABLED:
+        return _compute_layout_irl(win_w, win_h)
     win_w = max(win_w, MIN_WIN_W)
     win_h = max(win_h, MIN_WIN_H)
 
@@ -183,4 +189,55 @@ def compute_layout(win_w: int, win_h: int) -> Layout:
         button_powerup=button_powerup,
         button_retreat=button_retreat,
         button_options=button_options,
+        irl=None,
+    )
+
+
+def _compute_layout_irl(win_w: int, win_h: int) -> Layout:
+    """Layout when the IRL backdrop is active.
+
+    Boards live in image-derived regions (radar = rectangle, local = trapezoid).
+    The original right-column sidebar collapses into top + bottom horizontal
+    strips that float ~5 px inside the window edges, overlaying the photo's
+    "negative space" (panel area above the radar, keyboard area below).
+    """
+    win_w = max(irl_layout.MIN_WIN_W, win_w)
+    win_h = max(irl_layout.MIN_WIN_H, win_h)
+
+    geom = irl_layout.compute_irl_geometry(win_w, win_h)
+    panels = irl_layout.compute_irl_panels(geom)
+    cell_size, enemy_origin = irl_layout.compute_irl_grid_origin(
+        geom.radar_rect, GRID_SIZE,
+    )
+
+    # Local board "panel" = the trapezoid bounding box. The actual draw uses
+    # the perspective warp inside this bbox. own_origin is unused for
+    # rendering (the warp owns it) but kept for fallback hit-testing.
+    own_panel = geom.local_bbox.copy()
+    own_origin = (geom.local_bbox.x, geom.local_bbox.y)
+
+    return Layout(
+        win_w=win_w,
+        win_h=win_h,
+        cell_size=cell_size,
+        enemy_panel=geom.radar_rect.copy(),
+        own_panel=own_panel,
+        enemy_origin=enemy_origin,
+        own_origin=own_origin,
+        turn_panel=panels["turn_panel"],
+        npc_panel=panels["npc_panel"],
+        powerups_panel=panels["powerups_panel"],
+        inventory_panel=panels["inventory_panel"],
+        weapon_panel=panels["weapon_panel"],
+        log_panel=panels["log_panel"],
+        bottom_bar=panels["action_bar"],
+        command_panel=panels["command_panel"],
+        health_panel=panels["health_panel"],
+        shields_panel=panels["shields_panel"],
+        status_panel=panels["status_panel"],
+        button_end_turn=panels["button_end_turn"],
+        button_powerup=panels["button_powerup"],
+        button_retreat=panels["button_retreat"],
+        button_options=panels["button_options"],
+        irl=geom,
     )

@@ -26,6 +26,7 @@ import pygame
 
 from engine.grid import BattleGrid, TileState, GRID_SIZE
 from engine import layout as layoutmod
+from engine import irl_layout
 from engine import theme as th
 
 if TYPE_CHECKING:
@@ -120,8 +121,8 @@ class Effect:
 # Renderer
 # ---------------------------------------------------------------------------
 
-DEFAULT_WIN_W = 1280
-DEFAULT_WIN_H = 800
+DEFAULT_WIN_W = irl_layout.DEFAULT_WIN_W if irl_layout.ENABLED else 1280
+DEFAULT_WIN_H = irl_layout.DEFAULT_WIN_H if irl_layout.ENABLED else 800
 
 
 class BattleRenderer:
@@ -206,6 +207,19 @@ class BattleRenderer:
     # ------------------------------------------------------------------
 
     def init_display(self) -> pygame.Surface:
+        # Auto-shrink the IRL default if it exceeds the user's display
+        # (a 1080p screen leaves ~1040 px after the taskbar). Without this
+        # the window can spawn taller than the screen and become unusable.
+        if self.layout.irl is not None:
+            try:
+                pygame.display.init()
+                info = pygame.display.Info()
+                target = irl_layout.fit_to_display(info.current_w, info.current_h)
+            except pygame.error:
+                target = (self.layout.win_w, self.layout.win_h)
+            if target != (self.layout.win_w, self.layout.win_h):
+                self.layout = layoutmod.compute_layout(*target)
+
         screen = pygame.display.set_mode(
             (self.layout.win_w, self.layout.win_h),
             pygame.RESIZABLE,
@@ -348,6 +362,12 @@ class BattleRenderer:
         self._sprites["shop_bg"] = self._sprites["menu_bg"]
         self._sprites["reward_bg"] = self._sprites["menu_bg"]
 
+        # IRL backdrop — full-window photo when irl_layout.ENABLED.
+        if self.layout.irl is not None:
+            photo = irl_layout.load_photo(self.layout.win_w, self.layout.win_h)
+            if photo is not None:
+                self._sprites["irl_bg"] = photo
+
         # Splash / banners
         self._load_sprite("splash_logo", "assets/ui/splash_logo.png")
         self._load_sprite("victory_banner", "assets/ui/victory_banner.png")
@@ -413,6 +433,11 @@ class BattleRenderer:
     # ------------------------------------------------------------------
 
     def screen_to_grid(self, sx: int, sy: int, which: str = "top") -> tuple[int, int] | None:
+        # IRL mode: the local (bottom) board is a perspective-warped trapezoid.
+        # Reverse the warp to recover the (col, row) under the cursor. The
+        # radar (top) stays a normal rectangle and uses the simple path.
+        if which == "bottom" and self.layout.irl is not None:
+            return irl_layout.screen_to_local_grid(sx, sy, self.layout.irl, GRID_SIZE)
         origin = self.layout.enemy_origin if which == "top" else self.layout.own_origin
         cs = self.layout.cell_size
         gx = (sx - origin[0]) // cs
@@ -482,15 +507,26 @@ class BattleRenderer:
     ) -> None:
         self._draw_background(screen)
 
+        irl = self.layout.irl
         # ---- Grid panels ----
-        self._draw_grid_panel(
-            screen, self.layout.enemy_panel, self.layout.enemy_origin,
-            "ENEMY WATERS", th.ACCENT_PINK, player_grid, tracking=True,
-        )
-        self._draw_grid_panel(
-            screen, self.layout.own_panel, self.layout.own_origin,
-            "YOUR FLEET", th.ACCENT_CYAN, player_grid, tracking=False,
-        )
+        if irl is not None:
+            # Radar = rectangular fit inside photo; chrome off (photo is the chrome).
+            self._draw_grid_panel(
+                screen, self.layout.enemy_panel, self.layout.enemy_origin,
+                "ENEMY WATERS", th.ACCENT_PINK, player_grid, tracking=True,
+                chrome=False, labels=True,
+            )
+            # Local board = perspective-warped trapezoid.
+            self._draw_local_board_irl(screen, player_grid)
+        else:
+            self._draw_grid_panel(
+                screen, self.layout.enemy_panel, self.layout.enemy_origin,
+                "ENEMY WATERS", th.ACCENT_PINK, player_grid, tracking=True,
+            )
+            self._draw_grid_panel(
+                screen, self.layout.own_panel, self.layout.own_origin,
+                "YOUR FLEET", th.ACCENT_CYAN, player_grid, tracking=False,
+            )
 
         # ---- Transient effects ----
         self._draw_and_tick_effects(screen)
@@ -534,25 +570,45 @@ class BattleRenderer:
         accent: tuple[int, int, int],
         grid: BattleGrid,
         tracking: bool,
+        chrome: bool = True,
+        labels: bool = True,
+        cell_size_override: int | None = None,
     ) -> None:
-        th.draw_panel(screen, panel, title=title, accent=accent)
+        if chrome:
+            th.draw_panel(screen, panel, title=title, accent=accent)
 
         ox, oy = origin
-        cs = self.layout.cell_size
+        cs = cell_size_override if cell_size_override is not None else self.layout.cell_size
 
         # Column letters above + row numbers left, both inside the panel.
-        for i in range(GRID_SIZE):
-            label = th.Fonts.mono_small.render(COLUMN_LABELS[i], True, th.ACCENT_CYAN_DIM)
-            screen.blit(label, (ox + i * cs + cs // 2 - label.get_width() // 2, oy - 14))
-            num = th.Fonts.mono_small.render(str(i + 1), True, th.ACCENT_CYAN_DIM)
-            screen.blit(num, (ox - 14, oy + i * cs + cs // 2 - num.get_height() // 2))
+        if labels:
+            for i in range(GRID_SIZE):
+                label = th.Fonts.mono_small.render(COLUMN_LABELS[i], True, th.ACCENT_CYAN_DIM)
+                screen.blit(label, (ox + i * cs + cs // 2 - label.get_width() // 2, oy - 14))
+                num = th.Fonts.mono_small.render(str(i + 1), True, th.ACCENT_CYAN_DIM)
+                screen.blit(num, (ox - 14, oy + i * cs + cs // 2 - num.get_height() // 2))
+
+        # Pre-scale per-cell sprites if the overridden cs differs from the
+        # layout's baked cell size (used by IRL-mode warped local-board path).
+        layout_cs = self.layout.cell_size
+        if cs != layout_cs:
+            wdark = pygame.transform.scale(self._sprites["water_dark"], (cs, cs))
+            wlight = pygame.transform.scale(self._sprites["water_light"], (cs, cs))
+            fog = pygame.transform.scale(self._sprites["fog"], (cs, cs)) if "fog" in self._sprites else None
+            dmg_overlay = pygame.transform.scale(self._sprites["damage_overlay"], (cs, cs)) if "damage_overlay" in self._sprites else None
+            chest_hidden = pygame.transform.scale(self._sprites["chest_hidden"], (cs, cs)) if "chest_hidden" in self._sprites else None
+        else:
+            wdark = self._sprites["water_dark"]
+            wlight = self._sprites["water_light"]
+            fog = self._sprites.get("fog")
+            dmg_overlay = self._sprites.get("damage_overlay")
+            chest_hidden = self._sprites.get("chest_hidden")
 
         # Cell tiles
         for row in range(GRID_SIZE):
             for col in range(GRID_SIZE):
                 rect = pygame.Rect(ox + col * cs, oy + row * cs, cs, cs)
-                water_key = "water_dark" if (row + col) % 2 == 0 else "water_light"
-                screen.blit(self._sprites[water_key], rect.topleft)
+                screen.blit(wdark if (row + col) % 2 == 0 else wlight, rect.topleft)
 
                 if tracking:
                     tile = grid.tracking[row][col]
@@ -561,22 +617,22 @@ class BattleRenderer:
                     elif tile == TileState.MISS:
                         self._draw_miss_marker(screen, rect)
                     elif tile == TileState.UNKNOWN:
-                        if "fog" in self._sprites:
-                            screen.blit(self._sprites["fog"], rect.topleft)
+                        if fog is not None:
+                            screen.blit(fog, rect.topleft)
                 else:
                     tile = grid.own[row][col]
                     if tile == TileState.SHIP:
                         self._draw_ship_segment(screen, grid, col, row, rect)
                     elif tile == TileState.HIT:
                         self._draw_ship_segment(screen, grid, col, row, rect)
-                        if "damage_overlay" in self._sprites:
-                            screen.blit(self._sprites["damage_overlay"], rect.topleft)
+                        if dmg_overlay is not None:
+                            screen.blit(dmg_overlay, rect.topleft)
                         self._draw_hit_marker(screen, rect)
                     elif tile == TileState.MISS:
                         self._draw_miss_marker(screen, rect)
                     elif tile == TileState.CHEST:
-                        if "chest_hidden" in self._sprites:
-                            screen.blit(self._sprites["chest_hidden"], rect.topleft)
+                        if chest_hidden is not None:
+                            screen.blit(chest_hidden, rect.topleft)
 
                 # Movement/repair fade: a MISS marker that was just cleared
                 # lingers on top of the cell at decreasing alpha for ~3s.
@@ -586,6 +642,109 @@ class BattleRenderer:
                     self._draw_miss_fade(screen, rect, fade_remaining)
 
                 pygame.draw.rect(screen, th.GRID_LINE_DIM, rect, 1)
+
+    def _draw_local_board_irl(
+        self,
+        screen: pygame.Surface,
+        grid: BattleGrid,
+        ship_preview: tuple | None = None,
+    ) -> None:
+        """Render the local (own) board into a square offscreen surface, then
+        perspective-warp into the photo's trapezoidal panel.
+
+        ``ship_preview`` is an optional tuple ``(template, cursor_pos, horizontal)``
+        used during the placement screen — drawn onto the source surface
+        before the warp so the ghost obeys the same perspective.
+        """
+        irl = self.layout.irl
+        if irl is None:
+            return
+        src_size = irl.local_src_size
+        cs = src_size // GRID_SIZE
+        # Recentre so the cs * GRID_SIZE block sits inside src_size with
+        # any leftover pixels split symmetrically (transparent border).
+        margin = (src_size - cs * GRID_SIZE) // 2
+        src = pygame.Surface((src_size, src_size), pygame.SRCALPHA)
+        # Subtle dark backing so the warped grid reads against the photo.
+        pygame.draw.rect(
+            src, (8, 14, 28, 180),
+            pygame.Rect(margin, margin, cs * GRID_SIZE, cs * GRID_SIZE),
+        )
+        # Render cells/ships/markers without panel chrome onto the source.
+        self._draw_grid_panel(
+            src,
+            pygame.Rect(0, 0, src_size, src_size),
+            (margin, margin),
+            "", th.ACCENT_CYAN, grid, tracking=False,
+            chrome=False, labels=False,
+            cell_size_override=cs,
+        )
+        # Optional ship preview during placement.
+        if ship_preview is not None:
+            template, cursor_pos, horizontal = ship_preview
+            if cursor_pos is not None:
+                self._draw_ship_preview_into(
+                    src, (margin, margin), cs, cursor_pos, template, horizontal, grid,
+                )
+
+        warped = irl_layout.warp_surface_to_quad(src, irl)
+        # Soft drop-shadow around the trapezoid (drawn before the warped board
+        # so the shadow appears outside its edges).
+        self._draw_quad_shadow(screen, irl.local_quad)
+        screen.blit(warped, irl.local_bbox.topleft)
+        # Faint inner border tracing the trapezoid for definition.
+        pygame.draw.polygon(screen, (8, 14, 28), irl.local_quad, 2)
+
+    def _draw_ship_preview_into(
+        self,
+        target: pygame.Surface,
+        origin: tuple[int, int],
+        cs: int,
+        cursor_pos: tuple[int, int],
+        template,
+        horizontal: bool,
+        grid: BattleGrid,
+    ) -> None:
+        """Variant of _draw_ship_preview that paints onto an arbitrary surface
+        at a given cell size — used so the preview is warped along with the
+        local board in IRL mode."""
+        ox, oy = origin
+        gx, gy = cursor_pos
+        valid = grid.can_place_ship(template, gx, gy, horizontal)
+        for i in range(template.length):
+            cx, cy = (gx + i, gy) if horizontal else (gx, gy + i)
+            if 0 <= cx < GRID_SIZE and 0 <= cy < GRID_SIZE:
+                rect = pygame.Rect(ox + cx * cs, oy + cy * cs, cs, cs)
+                ghost = pygame.Surface((cs, cs), pygame.SRCALPHA)
+                color = (74, 222, 128, 90) if valid else (239, 68, 68, 90)
+                ghost.fill(color)
+                target.blit(ghost, rect.topleft)
+                border = th.ACCENT_GREEN if valid else th.HEALTH_RED
+                pygame.draw.rect(target, border, rect, 2)
+
+    def _draw_quad_shadow(
+        self,
+        screen: pygame.Surface,
+        quad: tuple[tuple[int, int], ...],
+        spread: int = 14,
+        layers: int = 4,
+    ) -> None:
+        """Soft drop-shadow around a polygon. Layers a few translucent
+        polygons stepped outwards from the quad's centroid to fake a blur."""
+        cx = sum(p[0] for p in quad) / len(quad)
+        cy = sum(p[1] for p in quad) / len(quad)
+        for i in range(layers, 0, -1):
+            offset = spread * i / layers
+            alpha = int(50 * (i / layers))
+            pts = []
+            for px, py in quad:
+                dx, dy = px - cx, py - cy
+                length = max(1.0, (dx * dx + dy * dy) ** 0.5)
+                pts.append((px + dx / length * offset, py + dy / length * offset))
+            shadow = pygame.Surface((screen.get_width(), screen.get_height()),
+                                    pygame.SRCALPHA)
+            pygame.draw.polygon(shadow, (0, 0, 0, alpha), pts)
+            screen.blit(shadow, (0, 0))
 
     def _draw_ship_segment(
         self,
@@ -607,8 +766,11 @@ class BattleRenderer:
         else:
             part = "mid"
         key = f"{ship.ship_id}_{part}_{orient}"
-        if key in self._sprites:
-            screen.blit(self._sprites[key], rect.topleft)
+        sprite = self._sprites.get(key)
+        if sprite is not None:
+            if sprite.get_size() != (rect.w, rect.h):
+                sprite = pygame.transform.scale(sprite, (rect.w, rect.h))
+            screen.blit(sprite, rect.topleft)
         else:
             screen.fill(ship.color, rect)
 
@@ -811,9 +973,9 @@ class BattleRenderer:
         rows = 2
         gap = 6
         pad = 10
-        avail_w = inner.w - pad * 2 - gap * (cols - 1)
-        avail_h = inner.h - 18 - gap * (rows - 1) - pad
-        slot_size = min(avail_w // cols, avail_h // rows)
+        avail_w = max(1, inner.w - pad * 2 - gap * (cols - 1))
+        avail_h = max(1, inner.h - 18 - gap * (rows - 1) - pad)
+        slot_size = max(8, min(avail_w // cols, avail_h // rows))
         total_w = cols * slot_size + gap * (cols - 1)
         total_h = rows * slot_size + gap * (rows - 1)
         sx = inner.x + (inner.w - total_w) // 2
@@ -891,8 +1053,9 @@ class BattleRenderer:
         inner = th.draw_panel(screen, rect, title="WEAPON SYSTEM", accent=th.ACCENT_PINK, icon="◎")
 
         pad = 10
-        # Icon left
-        icon_size = min(40, inner.h - pad * 2)
+        # Icon left — clamp to 1 so we never call smoothscale with a
+        # non-positive size on very thin panels (IRL bottom strip).
+        icon_size = max(1, min(40, inner.h - pad * 2))
         icon_rect = pygame.Rect(inner.x + pad, inner.y + (inner.h - icon_size) // 2,
                                 icon_size, icon_size)
         if selected_item is not None:
@@ -1100,6 +1263,11 @@ class BattleRenderer:
     # ------------------------------------------------------------------
 
     def _draw_background(self, screen: pygame.Surface, key: str | None = None) -> None:
+        # IRL mode: photo backdrop fills the window unless a specific
+        # non-battle background was requested (game over / shop screens).
+        if key is None and "irl_bg" in self._sprites:
+            screen.blit(self._sprites["irl_bg"], (0, 0))
+            return
         if key and key in self._sprites:
             screen.blit(self._sprites[key], (0, 0))
         else:
@@ -1109,9 +1277,19 @@ class BattleRenderer:
         dt = 16
         alive: list[Effect] = []
         cs = self.layout.cell_size
+        is_irl = self.layout.irl is not None
         for eff in self._effects:
             sprite = self._sprites.get(eff.sprite_key)
             if sprite is None:
+                continue
+            # In IRL mode the local (bottom) board is perspective-warped, so
+            # axis-aligned effect sprites would not register against the
+            # warped cells. Tick them but skip the visual blit until effects
+            # are routed through the warp pipeline.
+            if is_irl and eff.which != "top":
+                eff.remaining_ms -= dt
+                if eff.remaining_ms > 0:
+                    alive.append(eff)
                 continue
             origin = self.layout.enemy_origin if eff.which == "top" else self.layout.own_origin
             rect = pygame.Rect(origin[0] + eff.col * cs, origin[1] + eff.row * cs, cs, cs)
@@ -1152,19 +1330,24 @@ class BattleRenderer:
     ) -> None:
         self._draw_background(screen)
 
-        # Use the own grid panel position; ignore the enemy panel for placement.
-        # Draw a single, larger grid in the left column.
-        self._draw_grid_panel(
-            screen, self.layout.own_panel, self.layout.own_origin,
-            "PLACE YOUR SHIPS", th.ACCENT_PINK, grid, tracking=False,
-        )
-
-        # Ship preview at cursor
-        if current_ship_idx is not None and cursor_pos is not None:
-            self._draw_ship_preview(
-                screen, self.layout.own_origin, cursor_pos,
-                templates[current_ship_idx], horizontal, grid,
+        irl = self.layout.irl
+        if irl is not None:
+            # Local board with optional ship-preview ghost, warped together.
+            preview = None
+            if current_ship_idx is not None and cursor_pos is not None:
+                preview = (templates[current_ship_idx], cursor_pos, horizontal)
+            self._draw_local_board_irl(screen, grid, ship_preview=preview)
+        else:
+            # Use the own grid panel position; ignore the enemy panel for placement.
+            self._draw_grid_panel(
+                screen, self.layout.own_panel, self.layout.own_origin,
+                "PLACE YOUR SHIPS", th.ACCENT_PINK, grid, tracking=False,
             )
+            if current_ship_idx is not None and cursor_pos is not None:
+                self._draw_ship_preview(
+                    screen, self.layout.own_origin, cursor_pos,
+                    templates[current_ship_idx], horizontal, grid,
+                )
 
         # Roster panel — reuse the inventory panel area for the ship list.
         roster_rect = pygame.Rect(

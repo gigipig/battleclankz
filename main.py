@@ -42,7 +42,7 @@ NPC_TURN_DELAY_MS = 600  # milliseconds to pause before NPC shoots
 # Layered impact sounds — picked at random per resolved tile so consecutive
 # shots don't sound identical. Per-weapon firing sounds live on Item.sound.
 HIT_SFX_POOL = ("hit", "hit_a", "hit_boom", "hit_deep", "hit_huge", "hit_tearing")
-MISS_SFX_POOL = ("miss", "splash_a", "splash_b", "splash_c", "splash_wilhelm")
+MISS_SFX_POOL = ("miss", "splash_a", "splash_b", "splash_c")
 
 # Powerup effects whose target tile is on the ENEMY grid, not own grid.
 ENEMY_TARGETED_POWERUPS = {"reveal_ship"}
@@ -512,7 +512,7 @@ def main() -> None:
 
         if event.hit:
             msg = f"{name} hits at {chr(65 + event.x)}{event.y + 1}!"
-            audio.play(random.choice(HIT_SFX_POOL))
+            audio.play_delayed(random.choice(HIT_SFX_POOL), random.randint(100, 150))
             renderer.spawn_effect("explosion", event.x, event.y, which, 500)
             if event.sunk_ship:
                 msg += f" {event.sunk_ship} SUNK!"
@@ -561,7 +561,7 @@ def main() -> None:
                 elif event.shooter_id == player_id:
                     npc_say("player_sunk" if event.sunk_ship else "player_hit")
         else:
-            audio.play(random.choice(MISS_SFX_POOL))
+            audio.play_delayed(random.choice(MISS_SFX_POOL), random.randint(100, 150))
             renderer.spawn_effect("splash", event.x, event.y, which, 350)
             renderer.add_message(f"{name} misses at {chr(65 + event.x)}{event.y + 1}.", (150, 150, 170))
             shooter_streak["miss_since_sink"] += 1
@@ -916,6 +916,8 @@ def main() -> None:
                     ) else ""
                     if selected_weapon and selected_weapon.is_weapon and selected_weapon.sound:
                         audio.play(selected_weapon.sound)
+                    else:
+                        audio.play("cannon")
                     result = UseWeaponAction(
                         entity_id=player_id, target_id=npc_id,
                         x=shot[0], y=shot[1], weapon_id=weapon_id,
@@ -962,6 +964,8 @@ def main() -> None:
 
                     if npc_weapon and npc_weapon.sound:
                         audio.play(npc_weapon.sound)
+                    else:
+                        audio.play("cannon")
                     result = UseWeaponAction(
                         entity_id=npc_id, target_id=player_id,
                         x=shot_x, y=shot_y,
