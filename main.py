@@ -918,6 +918,7 @@ def main() -> None:
                         audio.play(selected_weapon.sound)
                     else:
                         audio.play("cannon")
+                    renderer.start_weapon_splash(selected_weapon, "top")
                     result = UseWeaponAction(
                         entity_id=player_id, target_id=npc_id,
                         x=shot[0], y=shot[1], weapon_id=weapon_id,
@@ -966,6 +967,7 @@ def main() -> None:
                         audio.play(npc_weapon.sound)
                     else:
                         audio.play("cannon")
+                    renderer.start_weapon_splash(npc_weapon, "bottom")
                     result = UseWeaponAction(
                         entity_id=npc_id, target_id=player_id,
                         x=shot_x, y=shot_y,

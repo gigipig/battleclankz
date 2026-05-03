@@ -117,6 +117,20 @@ class Effect:
         self.remaining_ms = lifetime_ms
 
 
+class WeaponSplash:
+    """Big weapon icon centered over a grid panel — fires on every shot.
+    Scales in (0..120ms), holds (120..300ms), fades + grows out (300..500ms)."""
+
+    __slots__ = ("sprite_key", "which", "remaining_ms", "lifetime_ms")
+    LIFETIME_MS = 500
+
+    def __init__(self, sprite_key: str, which: str) -> None:
+        self.sprite_key = sprite_key
+        self.which = which  # "top" = enemy panel; "bottom" = own panel
+        self.lifetime_ms = self.LIFETIME_MS
+        self.remaining_ms = self.LIFETIME_MS
+
+
 # ---------------------------------------------------------------------------
 # Renderer
 # ---------------------------------------------------------------------------
@@ -135,6 +149,7 @@ class BattleRenderer:
         # Sprite + log state
         self._sprites: dict[str, pygame.Surface] = {}
         self._effects: list[Effect] = []
+        self._splashes: list[WeaponSplash] = []
         self.messages: list[tuple[str, tuple[int, int, int]]] = []
         self.max_messages = 8  # plan: expand from 3 → 8
 
@@ -395,6 +410,32 @@ class BattleRenderer:
         if sprite_key not in self._sprites:
             return
         self._effects.append(Effect(sprite_key, col, row, which, lifetime_ms))
+
+    def start_weapon_splash(self, item, which: str) -> None:
+        """Briefly slam the weapon's icon over the target grid panel.
+
+        ``which`` is ``"top"`` (enemy panel — player firing) or ``"bottom"``
+        (own panel — enemy firing). Prefers ``item.image2`` if set so callers
+        can wire a punchier "fire-cue" sprite separate from the inventory icon;
+        falls back to ``item.image``, then to the standard-shot icon for
+        basic (no-weapon) firing.
+        """
+        # image2 is the dedicated splash art (often a gun sprite); image is the
+        # inventory icon. Fall back to weapon_standard for basic shots.
+        candidates: list[str] = []
+        if item is not None:
+            for attr in ("image2", "image"):
+                key = getattr(item, attr, "") or ""
+                if key:
+                    candidates.append(key)
+        candidates.append("weapon_standard")
+        for key in candidates:
+            if f"{key}_lg" in self._sprites:
+                self._splashes.append(WeaponSplash(f"{key}_lg", which))
+                return
+            if key in self._sprites:
+                self._splashes.append(WeaponSplash(key, which))
+                return
 
     def start_miss_fade(
         self,
@@ -1313,6 +1354,48 @@ class BattleRenderer:
                 for k, rem in self._miss_fades.items()
                 if rem - dt > 0
             }
+
+        # Weapon-fire splashes — drawn last so they sit on top of tile VFX.
+        if self._splashes:
+            self._draw_and_tick_splashes(screen, dt)
+
+    def _draw_and_tick_splashes(self, screen: pygame.Surface, dt: int) -> None:
+        alive: list[WeaponSplash] = []
+        for sp in self._splashes:
+            sprite = self._sprites.get(sp.sprite_key)
+            if sprite is None:
+                continue
+            panel = self.layout.enemy_panel if sp.which == "top" else self.layout.own_panel
+            # Target ~55% of the smaller panel dimension so the splash reads
+            # big without occluding more than half the grid.
+            target_px = int(min(panel.width, panel.height) * 0.55)
+            t = 1.0 - max(0.0, sp.remaining_ms / sp.lifetime_ms)  # 0 → 1 over lifetime
+            if t < 0.24:
+                # 0..120ms: scale-in 0.3 → 1.0, alpha 0 → 255
+                k = t / 0.24
+                scale = 0.3 + 0.7 * k
+                alpha = int(255 * k)
+            elif t < 0.60:
+                # 120..300ms: hold full size + opacity
+                scale = 1.0
+                alpha = 255
+            else:
+                # 300..500ms: gentle grow 1.0 → 1.15, fade 255 → 0
+                k = (t - 0.60) / 0.40
+                scale = 1.0 + 0.15 * k
+                alpha = int(255 * (1.0 - k))
+            size = max(1, int(target_px * scale))
+            try:
+                scaled = pygame.transform.smoothscale(sprite, (size, size))
+            except (pygame.error, ValueError):
+                scaled = pygame.transform.scale(sprite, (size, size))
+            scaled.set_alpha(max(0, min(255, alpha)))
+            rect = scaled.get_rect(center=panel.center)
+            screen.blit(scaled, rect.topleft)
+            sp.remaining_ms -= dt
+            if sp.remaining_ms > 0:
+                alive.append(sp)
+        self._splashes = alive
 
     # ------------------------------------------------------------------
     # Placement screen
