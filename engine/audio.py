@@ -52,6 +52,11 @@ class AudioManager:
         except Exception:
             pass
 
+    def set_sound_volume(self, key: str, volume: float) -> None:
+        snd = self._sounds.get(key)
+        if snd:
+            snd.set_volume(max(0.0, min(1.0, volume)))
+
     def play(self, key: str) -> None:
         if not self.enabled:
             return
@@ -155,9 +160,8 @@ def load_all_audio() -> AudioManager:
     audio = AudioManager()
 
     sfx_map = {
-        "shot_fire": "assets/sfx/scifi-shot.ogg",
+        "shot_fire": "assets/sfx/halflife1weapons/valve/sound/weapons/dbarrel1.wav",
         "hit": "assets/sfx/invaders-damage.ogg",
-        "miss": "assets/sfx/scifi-wave.ogg",
         "ship_sunk": "assets/sfx/scifi-deconstruct.ogg",
         "chest_reveal": "assets/sfx/space-phazer-annoying.ogg",
         "chest_open": "assets/sfx/space-blob-open.ogg",
@@ -226,6 +230,9 @@ def load_all_audio() -> AudioManager:
     }
     for key, path in sfx_map.items():
         audio.load_sound(key, path)
+
+    # dbarrel1.wav is hot — pull it down so it sits under the cannon layer.
+    audio.set_sound_volume("shot_fire", audio.sfx_volume * 0.45)
 
     audio.set_battle_playlist(_list_battle_tracks())
 

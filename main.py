@@ -42,7 +42,7 @@ NPC_TURN_DELAY_MS = 600  # milliseconds to pause before NPC shoots
 # Layered impact sounds — picked at random per resolved tile so consecutive
 # shots don't sound identical. Per-weapon firing sounds live on Item.sound.
 HIT_SFX_POOL = ("hit", "hit_a", "hit_boom", "hit_deep", "hit_huge", "hit_tearing")
-MISS_SFX_POOL = ("miss", "splash_a", "splash_b", "splash_c")
+MISS_SFX_POOL = ("splash_a", "splash_b", "splash_c")
 
 # Powerup effects whose target tile is on the ENEMY grid, not own grid.
 ENEMY_TARGETED_POWERUPS = {"reveal_ship"}
@@ -479,7 +479,7 @@ def main() -> None:
     audio = world.get_resource("audio")
 
     # Start menu music
-    audio.play_music("assets/music/menu_theme.ogg")
+    audio.play_music("assets/music/battle/oriath_dock.mp3")
 
     def npc_say(key: str) -> None:
         """Pull an NPC dialogue line by key and show it in the log."""
@@ -1252,7 +1252,7 @@ def main() -> None:
                         streak = rb.streak
 
                         states.replace(State.PLACEMENT)
-                        audio.play_music("assets/music/menu_theme.ogg")
+                        audio.play_music("assets/music/battle/oriath_dock.mp3")
                         renderer.messages.clear()
                         renderer.new_enemy_portrait(npc_tag.portrait_key if npc_tag else None)
                         renderer.set_enemy_label(
