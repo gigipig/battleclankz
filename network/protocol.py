@@ -22,10 +22,9 @@ from __future__ import annotations
 import json
 
 from engine.actions import Action, action_from_dict
-from engine.events import Event, event_from_dict, event_to_dict
 
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 def encode(kind: str, payload) -> bytes:
@@ -38,32 +37,6 @@ def decode(line: bytes) -> tuple[str, object]:
     """Parse a single newline-stripped wire frame. Returns (kind, payload)."""
     msg = json.loads(line.decode("utf-8"))
     return msg.get("kind", ""), msg.get("payload")
-
-
-def encode_action(action: Action) -> bytes:
-    """Shortcut: serialize an Action to an 'action' frame."""
-    return encode("action", action.to_dict())
-
-
-def decode_action(payload) -> Action:
-    """Shortcut: pull an Action from an 'action' frame payload."""
-    return action_from_dict(payload)
-
-
-def hello_frame(player_name: str, content_hash: str) -> bytes:
-    return encode("hello", {
-        "version": PROTOCOL_VERSION,
-        "player_name": player_name,
-        "content_hash": content_hash,
-    })
-
-
-def welcome_frame(entity_id: int, seed: int) -> bytes:
-    return encode("welcome", {
-        "version": PROTOCOL_VERSION,
-        "entity_id": entity_id,
-        "seed": seed,
-    })
 
 
 # ---------------------------------------------------------------------------
@@ -81,29 +54,7 @@ KIND_RESULT = "result"          # apply outcome from target → shooter:
                                 #   {events: [...], next_turn: entity_id,
                                 #    message: str, succeeded: bool}
 KIND_READY = "ready"            # sender finished shopping / wants next round
-KIND_CHAT = "chat"              # {text}
-
-
-def action_frame(action: Action) -> bytes:
-    """Wire-encode an Action so the target peer can run it."""
-    return encode(KIND_ACTION, action.to_dict())
-
-
-def result_frame(events: list, next_turn: int, message: str = "",
-                 succeeded: bool = True) -> bytes:
-    """Wire-encode an apply outcome — events captured + whose turn is next."""
-    return encode(KIND_RESULT, {
-        "events": [event_to_dict(e) for e in events],
-        "next_turn": int(next_turn),
-        "message": message,
-        "succeeded": bool(succeeded),
-    })
 
 
 def parse_action(payload) -> Action:
     return action_from_dict(payload)
-
-
-def parse_events(payload) -> list:
-    """Pull the event list out of a KIND_RESULT payload."""
-    return [event_from_dict(d) for d in payload.get("events", [])]

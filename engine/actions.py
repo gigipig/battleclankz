@@ -151,9 +151,17 @@ class PlaceShipAction(Action):
             horizontal=self.horizontal,
         ))
 
-        # Check if all ships placed
+        # Check if THIS fleet is now fully placed.
         if len(grid.ships) == len(templates):
             fleet.ships_placed = True
+            # And if EVERY fleet in the world is now placed, fire
+            # AllShipsPlaced so MP / multi-party setups can transition
+            # to battle without each peer tracking placement counts.
+            # Solo benefits too: NPC's fleet is pre-placed at setup, so
+            # this fires the moment the player finishes placement.
+            from engine.events import AllShipsPlaced
+            if all(f.ships_placed for _, f in world.query(Fleet)):
+                bus.emit(AllShipsPlaced())
 
         return ActionResult.success(f"Placed {template.name}")
 
@@ -672,6 +680,35 @@ class EndTurnAction(Action):
 
     def execute(self, world: World, bus: EventBus) -> ActionResult:
         return ActionResult.success("Turn passed.", passed=True)
+
+
+@register_action
+@dataclass
+class SignalReadyAction(Action):
+    """Client → server: 'I've finished phase X (e.g. shopping)'.
+
+    Server-side coordination action. The Server tracks per-player ready
+    sets in a session resource (``"ready_set:{phase}"``) and, when all
+    connected players have signalled, emits a ``PhaseChanged`` event +
+    clears the set. Used today for the SHOP → next-round transition;
+    extends to the REWARDS phase once that lands.
+
+    Doesn't mutate any game state — purely a coordination signal.
+    """
+    phase: str = ""
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        # The per-player tracking + PhaseChanged emission lives in
+        # engine/server.py — this action only validates that a phase
+        # was named. Server reads result.data to know which phase to
+        # tally for; emitting the event is the server's responsibility.
+        if not self.phase:
+            return ActionResult.failure("SignalReadyAction needs a phase")
+        return ActionResult.success(
+            f"Ready for {self.phase}.",
+            phase=self.phase,
+            entity_id=self.entity_id,
+        )
 
 
 @register_action

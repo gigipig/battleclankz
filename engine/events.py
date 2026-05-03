@@ -252,6 +252,19 @@ class BattleOver(Event):
 
 @register_event
 @dataclass
+class TurnChanged(Event):
+    """Server signals whose turn it is now.
+
+    Emitted after any action that may end a turn — UseWeaponAction,
+    ShootAction. Powerups and Buy/Sell don't trigger this since they
+    don't end turn. ``next_entity_id`` is the player who should act
+    next; clients compare against their ``local_id``.
+    """
+    next_entity_id: int = 0
+
+
+@register_event
+@dataclass
 class PhaseChanged(Event):
     """Server signals a session-wide phase transition.
 

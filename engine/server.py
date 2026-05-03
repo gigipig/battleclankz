@@ -30,10 +30,12 @@ from __future__ import annotations
 
 from typing import Iterable
 
-from engine.actions import Action, action_from_dict
+from engine.actions import (
+    Action, ShootAction, SignalReadyAction, UseWeaponAction, action_from_dict,
+)
 from engine.engine import Engine
 from engine.events import (
-    Event, ShipPlaced, ChestRevealed, event_to_dict,
+    Event, PhaseChanged, ShipPlaced, ChestRevealed, TurnChanged, event_to_dict,
 )
 from engine.transport import Connection
 
@@ -59,6 +61,7 @@ class Server:
         # entity_id ↔ connection (one client per player entity).
         self._conn_for_entity: dict[int, Connection] = {}
         self._entity_for_conn: dict[int, int] = {}  # id(conn) → entity_id
+        self._last_action_sender: int = 0  # see _handle_action
 
     # ------------------------------------------------------------------
     # Membership
@@ -128,6 +131,10 @@ class Server:
             })
             return
 
+        # Captured for _tally_ready below. apply() doesn't expose the
+        # sender, but the ready-tally path runs synchronously inside
+        # _handle_action so a sender attribute is fine.
+        self._last_action_sender = sender_id
         result, events = self.engine.apply(action)
 
         # Ack to the originator FIRST so they can update their UI
@@ -141,6 +148,39 @@ class Server:
         # Then broadcast events to every relevant client.
         for event in events:
             self._broadcast_event(event)
+
+        # Domain rule for turn-ending actions: shooter keeps turn on a
+        # successful hit (extra_turn=True), otherwise the action's
+        # target gets the turn. Powerups (Buy/Sell/Shield/Move/etc.)
+        # don't end turn — only ShootAction + UseWeaponAction do.
+        # Emitted AFTER the events so clients can update audio/log
+        # for the shot before the turn indicator flips.
+        if (result.succeeded
+                and isinstance(action, (ShootAction, UseWeaponAction))):
+            extra = bool(result.data.get("extra_turn", False))
+            target_id = getattr(action, "target_id", action.entity_id)
+            next_id = action.entity_id if extra else target_id
+            self._broadcast_event(TurnChanged(next_entity_id=next_id))
+
+        # Phase coordination: when every connected player has signalled
+        # ready for phase X, broadcast PhaseChanged(phase=X) and clear
+        # the tally. Lets clients gate transitions ("shop done" → next
+        # round) without each peer tracking the other's state directly.
+        if isinstance(action, SignalReadyAction) and result.succeeded:
+            self._tally_ready(result.data.get("phase", ""))
+
+    def _tally_ready(self, phase: str) -> None:
+        if not phase:
+            return
+        key = f"ready_set:{phase}"
+        ready: set[int] = self.engine.world.get_resource(key) or set()
+        ready = set(ready)  # copy in case caller mutates
+        ready.add(self._last_action_sender)
+        if ready >= set(self._conn_for_entity.keys()):
+            self.engine.world.set_resource(key, set())
+            self._broadcast_event(PhaseChanged(phase=phase))
+        else:
+            self.engine.world.set_resource(key, ready)
 
     # ------------------------------------------------------------------
     # Event broadcast (with visibility rules)

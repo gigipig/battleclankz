@@ -187,15 +187,18 @@ post-migration), and present (carry forward).
 - [x] Solo + MP behaviorally identical — verified by all four smoke tests
 - [x] **Bonus**: MP now uses per-ship-length gold (Carrier 5 → 60g w/ x1.2 mult; was flat 25g). Closes one of the gap-matrix items as a side-effect.
 
-### Step 3 — Migrate MP to Server/Client
-- [ ] `mp_battle.py`: host instantiates `Server`, builds local `Client` for itself, accepts TCP `Peer`, wraps in `TCPConnection`, attaches as second client
-- [ ] Joiner: instantiates `Client(TCPConnection(peer), local_id=2)`
-- [ ] Both clients wire `engine/handlers.py` factories to `client.view.bus`
-- [ ] Per-round reset uses `Server.reset_round(...)` (helper to add: clears grids, replaces NPC profile if applicable, resets streak/stats)
-- [ ] Wire format: drop `KIND_RESULT` in favor of `engine/server.py`'s `KIND_ACK` + `KIND_EVENT`. PROTOCOL_VERSION → 3.
-- [ ] Mirror-suppression code DELETED — server-auth model doesn't need it
-- [ ] `_replay_remote_event` closure DELETED — `engine/replay.py` does the job
-- [ ] LAN smoke test: two peers, full match including powerups + chests
+### Step 3 — Migrate MP to Server/Client ✅
+- [x] `mp_battle.py`: host instantiates `Server`, builds local `Client` for itself, accepts TCP `Peer`, wraps in `TCPConnection`, attaches as second client
+- [x] Joiner: instantiates `Client(TCPConnection(peer), local_id=2)`
+- [x] Both clients wire `engine/handlers.py` factories to `client.view.bus`
+- [x] Per-round reset via `_reset_round(server, client, ...)` helper (clears server + view grids; resets stats/streak in mp_battle.py)
+- [x] Wire format: dropped `KIND_RESULT` in favor of `engine/server.py`'s `KIND_ACK` + `KIND_EVENT`. PROTOCOL_VERSION → 3.
+- [x] Mirror-suppression code DELETED — server-auth has one source of truth, no mirror events to suppress
+- [x] `_replay_remote_event` closure DELETED — `engine/replay.py` covers ShotFired + MissesCleared + ShipPlaced
+- [x] **Schema additions for server-auth**: `TurnChanged` event (server emits after each shoot, clients update `state["my_turn"]`); `SignalReadyAction` (clients signal "shop done", server tallies and emits `PhaseChanged` when both ready); `PlaceShipAction.execute` now emits `AllShipsPlaced` when ALL fleets are placed (not just the actor's); `replay.py` now mutates view grid for `ShipPlaced`
+- [x] **Server-side coordination**: `Server._handle_action` emits `TurnChanged` after `UseWeaponAction`/`ShootAction`; tracks per-phase ready-set in `_tally_ready` and emits `PhaseChanged` when all clients signal
+- [x] LAN smoke test: `/tmp/mp_serverauth.py` — two threads, real TCP, full handshake → placement → battle → BattleOver, all 5 ships sunk, both clients agree on win/loss
+- [x] Old symmetric-model tests (`/tmp/mp_smoke.py`, `/tmp/mp_gold_check.py`) are obsolete — they tested `_build_engine`/`_wire_subscribers` which don't exist in server-auth. Coverage moved to `/tmp/mp_serverauth.py`.
 
 ### Step 4 — Close UI gaps in MP
 - [ ] Coord-buffer typing (port `_parse_coord` and the A-J/0-9/Enter/Backspace handling)

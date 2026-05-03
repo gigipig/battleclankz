@@ -37,9 +37,37 @@ def replay_event(world: World, event: Event) -> None:
         _replay_shot(world, event)
     elif isinstance(event, MissesCleared):
         _replay_misses_cleared(world, event)
-    # ChestRevealed, BattleOver, ShipPlaced, AllShipsPlaced, PowerupUsed
-    # don't directly mutate grid state the renderer reads — they're
+    elif isinstance(event, ShipPlaced):
+        _replay_ship_placed(world, event)
+    # ChestRevealed, BattleOver, AllShipsPlaced, PowerupUsed,
+    # TurnChanged, PhaseChanged don't mutate grid state — they're
     # informational. Audio + animation hooks listen on the bus.
+
+
+def _replay_ship_placed(world: World, event: ShipPlaced) -> None:
+    """Mirror a server-side ship placement onto the placer's view grid.
+
+    Privacy: the server only broadcasts ShipPlaced to the placer
+    (engine/server.py::_visibility_for), so this only runs on the
+    placer's client. Idempotent — if the ship is already on the grid
+    (e.g., client predicted), the underlying ``grid.place_ship`` returns
+    None and we leave the grid alone.
+    """
+    fleet = world.get_component(event.entity_id, Fleet)
+    if fleet is None:
+        return
+    templates = world.get_resource("ship_templates") or []
+    template = next(
+        (t for t in templates if t.ship_id == event.ship_id), None,
+    )
+    if template is None:
+        return
+    # Skip if a ship with this id is already on the grid (idempotent
+    # against re-replays or client-side prediction overlap).
+    for ship in fleet.grid.ships:
+        if ship.ship_id == event.ship_id:
+            return
+    fleet.grid.place_ship(template, event.x, event.y, event.horizontal)
 
 
 def _replay_shot(world: World, event: ShotFired) -> None:
