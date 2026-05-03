@@ -258,6 +258,13 @@ class BattleRenderer:
             (self.layout.win_w, self.layout.win_h),
             pygame.RESIZABLE,
         )
+        # Window managers (tiling WMs, narrow displays) can refuse the
+        # requested size and hand back a smaller surface. If we keep the
+        # original layout we'll draw panels off-screen and clicks won't
+        # land — recompute the layout to match the surface we actually got.
+        actual_w, actual_h = screen.get_size()
+        if (actual_w, actual_h) != (self.layout.win_w, self.layout.win_h):
+            self.layout = layoutmod.compute_layout(actual_w, actual_h)
         pygame.display.set_caption("Clankship")
         th.Fonts.init()
         self._load_sprites()
