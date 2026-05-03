@@ -153,38 +153,6 @@ class Cancelled(Event):
     cancelled: bool = False
 
 
-@dataclass
-class EntityMoved(Event):
-    entity_id: int = 0
-    old_x: int = 0
-    old_y: int = 0
-    new_x: int = 0
-    new_y: int = 0
-
-
-@dataclass
-class EntitySpawned(Event):
-    entity_id: int = 0
-    x: int = 0
-    y: int = 0
-
-
-@dataclass
-class EntityRemoved(Event):
-    entity_id: int = 0
-
-
-@dataclass
-class TurnAdvanced(Event):
-    turn_number: int = 0
-
-
-@dataclass
-class MapGenerated(Event):
-    width: int = 0
-    height: int = 0
-
-
 # ---------------------------------------------------------------------------
 # Battleships events
 # ---------------------------------------------------------------------------

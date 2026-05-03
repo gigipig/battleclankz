@@ -1,8 +1,8 @@
 """Action/command pattern — the single path for all game mutations.
 
 Every change to game state starts as an Action:
-  - Player presses arrow key → MoveAction
-  - AI decides to attack → MeleeAction
+  - Player clicks the enemy grid → ShootAction
+  - AI decides to attack → ShootAction
   - Network client sends intent → deserialized into an Action
 
 Actions are validated, executed, and produce Results. This gives us:
@@ -105,61 +105,6 @@ def action_from_dict(payload: dict) -> Action:
 def registered_actions() -> dict[str, type[Action]]:
     """Read-only view of the action registry (name -> class)."""
     return dict(_ACTION_REGISTRY)
-
-
-# ---------------------------------------------------------------------------
-# Movement
-# ---------------------------------------------------------------------------
-
-@register_action
-@dataclass
-class MoveAction(Action):
-    """Attempt to move an entity by (dx, dy) on the grid."""
-    dx: int = 0
-    dy: int = 0
-
-    def execute(self, world: World, bus: EventBus) -> ActionResult:
-        from engine.events import EntityMoved
-        from entities.components import Position
-
-        pos = world.get_component(self.entity_id, Position)
-        if pos is None:
-            return ActionResult.failure("Entity has no position")
-
-        new_x = pos.x + self.dx
-        new_y = pos.y + self.dy
-
-        game_map = world.get_resource("game_map")
-        if game_map is None:
-            return ActionResult.failure("No map loaded")
-
-        if not game_map.is_walkable(new_x, new_y):
-            return ActionResult.failure("Blocked")
-
-        # Check for entity collision — future: trigger bump-attack here
-        blocker = game_map.get_blocking_entity_at(new_x, new_y, world)
-        if blocker is not None:
-            return ActionResult.failure("Path blocked by entity", blocker_id=blocker)
-
-        old_x, old_y = pos.x, pos.y
-        pos.x = new_x
-        pos.y = new_y
-
-        bus.emit(EntityMoved(
-            entity_id=self.entity_id,
-            old_x=old_x, old_y=old_y,
-            new_x=new_x, new_y=new_y,
-        ))
-        return ActionResult.success()
-
-
-@register_action
-@dataclass
-class WaitAction(Action):
-    """Do nothing — skip a turn."""
-
-    def execute(self, world: World, bus: EventBus) -> ActionResult:
-        return ActionResult.success("Waited")
 
 
 # ---------------------------------------------------------------------------

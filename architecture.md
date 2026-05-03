@@ -1,78 +1,54 @@
-# Battleships Roguelike — Architecture
+# Clankship — Architecture
 
 ## Tech Stack
 
-- **Language:** Python 3
-- **Rendering:** pygame-ce (community edition)
-- **Roguelike algorithms:** python-tcod (FOV, pathfinding, dungeon generation)
-- **Networking:** asyncio + TCP sockets (direct IP host/client)
-- **Distribution:** PyInstaller (standalone executables per platform)
-- **Steam (future):** steamworks-py
+- **Language:** Python 3.10+
+- **Rendering:** pygame-ce
+- **Networking:** TCP sockets with newline-delimited JSON frames
 
-## Core Design Principles
+## Entry points
 
-### Everything Is Code
-No GUI editors, no scene trees, no inspector panels. Every aspect of the game lives in source files that can be read, written, and reasoned about programmatically. This maximizes what Claude can directly build and modify.
+- `python main.py` — solo vs AI
+- `python main.py --host [port]` / `python main.py --join HOST[:port]` — LAN 1v1
 
-### Data-Driven Content
-Monsters, items, abilities, and level definitions live in JSON data files. New content can be added without touching game code. Code defines behavior; data defines variety.
+## Module breakdown
 
-### ECS-Lite (Entity Component System)
-Game entities are composed of small, focused components (Fighter, Inventory, AI, etc.) rather than deep inheritance hierarchies. This keeps deep game logic clean and extensible without framework overhead.
+| Path                        | Role                                                                                            |
+| --------------------------- | ----------------------------------------------------------------------------------------------- |
+| `main.py`                   | Solo game loop, weapon-effect helpers, listener wiring                                          |
+| `mp_battle.py`              | LAN 1v1 loop — runs in parallel to the solo loop today                                          |
+| `engine/ecs.py`             | Lightweight ECS — entity ids, component dict, query/index, resources                            |
+| `engine/actions.py`         | Command pattern (`PlaceShipAction`, `ShootAction`) + JSON serialization registry                |
+| `engine/events.py`          | EventBus with priority + groups; battle events (`ShotFired`, `ChestRevealed`, `BattleOver`, …)   |
+| `engine/grid.py`            | 10×10 `BattleGrid` — placement, shot resolution, chests, shields, ship movement                 |
+| `engine/game_state.py`      | Phase enum + StateStack (PLACEMENT → PLAYING → GAME_OVER → REWARDS → SHOPPING)                  |
+| `engine/items.py`           | Inventory (8 slots), Item catalog, rarity, currency, chest/shop loot rolls                      |
+| `engine/ai.py`              | NPC shooting brain (random / hunt / hunt+target)                                                |
+| `engine/audio.py`           | SFX + music with graceful degradation                                                           |
+| `engine/data_loader.py`     | JSON loader for ships/items/npcs/chests/shop/rewards + content hash for MP handshake            |
+| `engine/battle_renderer.py` | All pygame drawing — placement, battle, shop, rewards, game-over, transient effects             |
+| `entities/components.py`    | Pure-data components — `Player`, `Fleet`, `Name`, `IsNPC`                                        |
+| `network/peer.py`           | TCP peer, background recv thread, thread-safe send                                              |
+| `network/protocol.py`       | Frame encode/decode, kinds (`hello`, `placed`, `shoot`, `shot_result`, …), version + hash       |
+| `data/*.json`               | All game content — `ships.json`, `items.json`, `npcs.json`, `chests.json`, `shop.json`, …        |
 
-### Start Simple, Grow Incrementally
-- Rendering starts with colored rectangles or placeholder sprites, upgradeable to polished art with zero code changes
-- Game logic starts with basic movement and combat, expandable to deep systems
-- Multiplayer is additive — single-player works first, networking layers on top
+## Key design patterns
 
-### Tile-Based Grid
-All gameplay occurs on a 2D tile grid. Sprites are rendered per-tile. This keeps rendering simple, collision trivial, and maps easy to reason about.
+- **ECS-lite.** Entities are int ids, components are dataclasses, systems are plain functions. No inheritance hierarchies.
+- **Action pattern.** All gameplay-mutating intents go through `Action.execute(world, bus)`; today only `PlaceShipAction` and `ShootAction` are wired through. Powerup/weapon effects still live as free functions in `main.py` — see `analysis.md` §3.
+- **Event bus.** Priority-ordered pub/sub (`FIRST → NORMAL → LATE → LAST`) decouples gold, audio, renderer effects, and stats from the action layer.
+- **Data-driven content.** Adding a new ship, NPC, weapon, or loot drop is a JSON edit — no code change.
+- **MP handshake with content hash.** Peers compare `data/*.json` hashes at connect time so mismatched data files refuse to connect (see `mp_battle.py`).
 
-### Turn-Based Everything
-Game logic and networking are both turn-based. The host validates actions and broadcasts state. No real-time synchronization complexity.
-
-### Cross-Platform From Day One
-- Develop on Linux
-- Target Linux + Windows (Mac possible)
-- PyInstaller bundles standalone executables per platform
-- No platform-specific dependencies
-
-### Shareware Distribution Model
-Content gating in game logic (e.g. demo: floors 1-5, full: all floors). No engine licensing concerns. Free demo, paid full version.
-
-## Project Structure
+## State machine (solo)
 
 ```
-battleships/
-├── main.py              # entry point, game loop
-├── engine/
-│   ├── game_map.py      # tcod-powered dungeon generation, FOV, pathfinding
-│   ├── renderer.py      # pygame sprite/tile rendering
-│   ├── input_handler.py # keyboard/mouse → game actions
-│   └── game_state.py    # turn management, state machine
-├── entities/
-│   ├── actor.py         # players, monsters
-│   ├── items.py         # equipment, consumables
-│   └── components.py    # ECS-style: Fighter, Inventory, AI
-├── network/
-│   ├── host.py          # TCP server, game state authority
-│   └── client.py        # connects to host, sends actions
-├── assets/
-│   └── tiles/           # placeholder PNGs, swap later
-└── data/
-    └── monsters.json    # data-driven definitions
+MAIN_MENU → PLACEMENT → PLAYING → GAME_OVER ─┬─ (won)  → REWARDS → SHOPPING → PLACEMENT
+                                             └─ (lost) → reset run, back to PLACEMENT
 ```
 
 ## Dependencies
 
 ```bash
-python3 -m pip install pygame-ce python-tcod
+python -m pip install -r requirements.txt
 ```
-
-## Networking Model
-
-- Direct IP-to-IP connection (one player hosts, others connect)
-- Host is authoritative — validates all actions, owns game state
-- Clients send intended actions, receive confirmed state updates
-- TCP for reliability (turn-based doesn't need UDP speed)
-- Designed to layer onto single-player without restructuring core logic

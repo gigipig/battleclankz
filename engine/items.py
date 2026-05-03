@@ -128,6 +128,21 @@ class Inventory:
             return item
         return None
 
+    def consume(self, item: Item) -> bool:
+        """Drop one charge from `item`; remove from inventory if exhausted.
+
+        Returns True if the item was located in the inventory and a use was
+        spent. Compares by identity so charges on a stacked-but-distinct item
+        are accounted for correctly.
+        """
+        for i, slot in enumerate(self.slots):
+            if slot is item:
+                slot.use()
+                if slot.uses == 0:
+                    self.slots[i] = None
+                return True
+        return False
+
     def get_weapons(self) -> list[tuple[int, Item]]:
         """Return (slot_index, item) for all weapons in inventory."""
         return [(i, item) for i, item in enumerate(self.slots) if item is not None and item.is_weapon]

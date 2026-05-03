@@ -206,6 +206,7 @@ def _run_battle(
     my_shots = 0
     my_hits = 0
     my_sinks = 0
+    enemy_ships_left = sum(1 for _ in templates)
     battle_over = False
     i_won: Optional[bool] = None
     # Gold is awarded on sinks. We don't know the opponent's ship lengths,
@@ -228,14 +229,45 @@ def _run_battle(
             if kind == protocol.KIND_SHOOT and not my_turn:
                 # Opponent shoots at us; run receive_shot locally.
                 px, py = int(payload["x"]), int(payload["y"])
+                # Reject shots aimed at tiles the opponent has already resolved.
+                # Without this, a buggy or hostile peer can pass our turn back to
+                # us by re-shooting their own previous tiles.
+                if not grid.in_bounds(px, py) or grid.own[py][px] in (
+                    TileState.HIT, TileState.MISS,
+                ):
+                    peer.send(protocol.KIND_SHOT_RESULT, {
+                        "x": px, "y": py,
+                        "result": "invalid",
+                        "sunk_ship": "",
+                        "ships_left": grid.ships_remaining(),
+                    })
+                    renderer.add_message(
+                        "Ignored an invalid shot from opponent.", (200, 150, 50),
+                    )
+                    continue
                 result, sunk, _chest = grid.receive_shot(px, py)
+                ships_left = grid.ships_remaining()
                 if result == TileState.SHIELDED:
-                    peer.send(protocol.KIND_SHOT_RESULT,
-                              {"x": px, "y": py, "result": "shielded", "sunk_ship": ""})
+                    peer.send(protocol.KIND_SHOT_RESULT, {
+                        "x": px, "y": py,
+                        "result": "shielded",
+                        "sunk_ship": "",
+                        "ships_left": ships_left,
+                    })
+                    # Shield absorbed → defender's turn now; mirror the miss path.
+                    renderer.add_message(
+                        f"Shield absorbed opponent's shot at {chr(65 + px)}{py + 1}.",
+                        (180, 200, 255),
+                    )
+                    my_turn = True
                 elif result == TileState.HIT:
                     sunk_name = sunk.name if sunk else ""
-                    peer.send(protocol.KIND_SHOT_RESULT,
-                              {"x": px, "y": py, "result": "hit", "sunk_ship": sunk_name})
+                    peer.send(protocol.KIND_SHOT_RESULT, {
+                        "x": px, "y": py,
+                        "result": "hit",
+                        "sunk_ship": sunk_name,
+                        "ships_left": ships_left,
+                    })
                     coord = f"{chr(65 + px)}{py + 1}"
                     if sunk_name:
                         renderer.add_message(f"Your {sunk_name} was SUNK at {coord}!", (230, 90, 90))
@@ -247,23 +279,33 @@ def _run_battle(
                         battle_over = True
                     # hit → opponent shoots again (my_turn stays False)
                 elif result == TileState.MISS:
-                    peer.send(protocol.KIND_SHOT_RESULT,
-                              {"x": px, "y": py, "result": "miss", "sunk_ship": ""})
+                    peer.send(protocol.KIND_SHOT_RESULT, {
+                        "x": px, "y": py,
+                        "result": "miss",
+                        "sunk_ship": "",
+                        "ships_left": ships_left,
+                    })
                     renderer.add_message(
                         f"Opponent missed at {chr(65 + px)}{py + 1}.",
                         (150, 180, 210),
                     )
                     my_turn = True
                 else:
-                    # UNKNOWN = invalid (already shot). Treat as miss and pass turn.
-                    peer.send(protocol.KIND_SHOT_RESULT,
-                              {"x": px, "y": py, "result": "miss", "sunk_ship": ""})
-                    my_turn = True
+                    # Unknown state we can't classify — surface it but keep playing.
+                    peer.send(protocol.KIND_SHOT_RESULT, {
+                        "x": px, "y": py,
+                        "result": "invalid",
+                        "sunk_ship": "",
+                        "ships_left": ships_left,
+                    })
 
             elif kind == protocol.KIND_SHOT_RESULT and awaiting_result and pending_shot:
                 px, py = pending_shot
                 rres = payload.get("result", "miss")
                 sunk_name = payload.get("sunk_ship", "") or ""
+                # Opponent's ship count after this shot (legacy peers omit it).
+                if "ships_left" in payload:
+                    enemy_ships_left = int(payload["ships_left"])
                 if rres == "hit":
                     grid.tracking[py][px] = TileState.HIT
                     my_hits += 1
@@ -282,6 +324,11 @@ def _run_battle(
                     # Shot absorbed — tile stays UNKNOWN, turn passes.
                     renderer.add_message("Shield absorbed your shot!", (180, 200, 255))
                     my_turn = False
+                elif rres == "invalid":
+                    renderer.add_message(
+                        "Opponent rejected the shot — try a different tile.",
+                        (200, 150, 50),
+                    )
                 else:
                     grid.tracking[py][px] = TileState.MISS
                     renderer.add_message(f"Miss at {chr(65 + px)}{py + 1}.",
@@ -333,7 +380,7 @@ def _run_battle(
             screen, grid, cursor,
             my_turn and not awaiting_result,
             grid.ships_remaining(),
-            sum(1 for _ in templates),  # opponent ship count — we don't know remaining
+            enemy_ships_left,
             inventory=inventory,
             currency=currency,
             selected_item=None,
@@ -488,6 +535,18 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
         _draw_wait_screen(
             renderer, screen, "VERSION MISMATCH",
             f"you={protocol.PROTOCOL_VERSION} peer={remote_hello.get('version')}",
+        )
+        time.sleep(2.5)
+        peer.close()
+        return 1
+
+    # Reject peers whose data files (ships, items, npcs) don't match ours —
+    # otherwise weapons or ship lengths can disagree mid-battle.
+    remote_hash = remote_hello.get("content_hash")
+    if remote_hash and remote_hash != content_hash:
+        _draw_wait_screen(
+            renderer, screen, "DATA MISMATCH",
+            "Your game data files differ from your opponent's.",
         )
         time.sleep(2.5)
         peer.close()

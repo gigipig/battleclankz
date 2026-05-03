@@ -91,8 +91,8 @@ class World:
         have ALL of the requested component types.
 
         Usage:
-            for eid, pos, fighter in world.query(Position, Fighter):
-                # process entities that can fight and have a position
+            for eid, fleet, name in world.query(Fleet, Name):
+                ...
         """
         if not comp_types:
             return
