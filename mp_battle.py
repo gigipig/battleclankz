@@ -560,17 +560,23 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
         peer.close()
         return 1
 
-    # Reject peers whose data files (ships, items, npcs) don't match ours —
-    # otherwise weapons or ship lengths can disagree mid-battle.
+    # Warn (don't reject) when data files differ. The hash covers every field
+    # in data/*.json — including sounds, descriptions, droprates — so a tiny
+    # balance tweak on one machine used to kill LAN play. Real desyncs (ship
+    # lengths, weapon effects) tend to surface as visible bugs anyway, so
+    # during active dev a warning is more useful than a hard block.
     remote_hash = remote_hello.get("content_hash")
     if remote_hash and remote_hash != content_hash:
-        _draw_wait_screen(
-            renderer, screen, "DATA MISMATCH",
-            "Your game data files differ from your opponent's.",
+        print(
+            f"[mp] data hash mismatch: local={content_hash} remote={remote_hash} "
+            f"— continuing anyway (ship/item differences may cause desync).",
+            flush=True,
         )
-        time.sleep(2.5)
-        peer.close()
-        return 1
+        _draw_wait_screen(
+            renderer, screen, "DATA MISMATCH (continuing)",
+            "Files differ — gameplay may desync.",
+        )
+        time.sleep(1.2)
 
     # Label the opponent using their declared name.
     opponent_name = str(remote_hello.get("player_name") or "Opponent")
