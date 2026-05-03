@@ -506,18 +506,24 @@ def main() -> None:
         # selected_weapon.sound). on_shot fires once per resolved tile, so we
         # only layer the splash/explosion impact here — not another fire boom.
         which = "top" if event.shooter_id == player_id else "bottom"
+        # Player shots get an animated projectile (~320ms) that needs to
+        # *land* before the impact VFX fires. NPC shots have only an
+        # informational badge, so resolve immediately.
+        is_player_shot = event.shooter_id == player_id
+        vfx_delay = 280 if is_player_shot else 0
+        sfx_delay_lo, sfx_delay_hi = (300, 340) if is_player_shot else (100, 150)
         shooter_streak = streak.setdefault(
             event.shooter_id, {"miss_since_sink": 0, "mult": 1.0},
         )
 
         if event.hit:
             msg = f"{name} hits at {chr(65 + event.x)}{event.y + 1}!"
-            audio.play_delayed(random.choice(HIT_SFX_POOL), random.randint(100, 150))
-            renderer.spawn_effect("explosion", event.x, event.y, which, 500)
+            audio.play_delayed(random.choice(HIT_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi))
+            renderer.spawn_effect("explosion", event.x, event.y, which, 500, delay_ms=vfx_delay)
             if event.sunk_ship:
                 msg += f" {event.sunk_ship} SUNK!"
                 audio.play("ship_sunk")
-                renderer.spawn_effect("ship_sinking", event.x, event.y, which, 900)
+                renderer.spawn_effect("ship_sinking", event.x, event.y, which, 900, delay_ms=vfx_delay)
 
                 # Clean-sink streak: no missed shots since the last sink
                 # means this one was "consecutive without missing" — add
@@ -561,8 +567,8 @@ def main() -> None:
                 elif event.shooter_id == player_id:
                     npc_say("player_sunk" if event.sunk_ship else "player_hit")
         else:
-            audio.play_delayed(random.choice(MISS_SFX_POOL), random.randint(100, 150))
-            renderer.spawn_effect("splash", event.x, event.y, which, 350)
+            audio.play_delayed(random.choice(MISS_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi))
+            renderer.spawn_effect("splash", event.x, event.y, which, 350, delay_ms=vfx_delay)
             renderer.add_message(f"{name} misses at {chr(65 + event.x)}{event.y + 1}.", (150, 150, 170))
             shooter_streak["miss_since_sink"] += 1
             shooter_streak["mult"] = 1.0

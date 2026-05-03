@@ -105,16 +105,23 @@ NPC_PORTRAITS = [
 
 
 class Effect:
-    """Transient on-screen sprite drawn at a grid cell for N ms."""
+    """Transient on-screen sprite drawn at a grid cell for N ms.
 
-    __slots__ = ("sprite_key", "col", "row", "which", "remaining_ms")
+    ``delay_ms`` lets callers schedule the effect to appear later — used to
+    sync hit/miss VFX with the player's projectile arrival rather than
+    triggering at the moment the action resolves on the engine side.
+    """
 
-    def __init__(self, sprite_key: str, col: int, row: int, which: str, lifetime_ms: int) -> None:
+    __slots__ = ("sprite_key", "col", "row", "which", "remaining_ms", "delay_ms")
+
+    def __init__(self, sprite_key: str, col: int, row: int, which: str,
+                 lifetime_ms: int, delay_ms: int = 0) -> None:
         self.sprite_key = sprite_key
         self.col = col
         self.row = row
         self.which = which  # "top" or "bottom"
         self.remaining_ms = lifetime_ms
+        self.delay_ms = max(0, int(delay_ms))
 
 
 class WeaponShot:
@@ -432,10 +439,11 @@ class BattleRenderer:
         if len(self.messages) > self.max_messages:
             self.messages.pop(0)
 
-    def spawn_effect(self, sprite_key: str, col: int, row: int, which: str, lifetime_ms: int = 450) -> None:
+    def spawn_effect(self, sprite_key: str, col: int, row: int, which: str,
+                     lifetime_ms: int = 450, delay_ms: int = 0) -> None:
         if sprite_key not in self._sprites:
             return
-        self._effects.append(Effect(sprite_key, col, row, which, lifetime_ms))
+        self._effects.append(Effect(sprite_key, col, row, which, lifetime_ms, delay_ms))
 
     def _resolve_weapon_sprite(self, item) -> str | None:
         """Pick the best loaded sprite key for an item. Prefers image2 (when
@@ -1363,6 +1371,11 @@ class BattleRenderer:
         cs = self.layout.cell_size
         is_irl = self.layout.irl is not None
         for eff in self._effects:
+            # Honour scheduled delay — invisible until the timer hits zero.
+            if eff.delay_ms > 0:
+                eff.delay_ms = max(0, eff.delay_ms - dt)
+                alive.append(eff)
+                continue
             sprite = self._sprites.get(eff.sprite_key)
             if sprite is None:
                 continue
@@ -1419,8 +1432,8 @@ class BattleRenderer:
             tp = 1.0 - (1.0 - t) * (1.0 - t)
             x = sh.src_x + (sh.dst_x - sh.src_x) * tp
             y = sh.src_y + (sh.dst_y - sh.src_y) * tp
-            # Subtle vertical arc — apex at midpoint, ~1 cell of lift.
-            arc = -self.layout.cell_size * 0.6 * (4 * tp * (1 - tp))
+            # Vertical arc — apex at midpoint, lifted ~1.4 cells.
+            arc = -self.layout.cell_size * 0.85 * (4 * tp * (1 - tp))
             y += arc
             try:
                 scaled = pygame.transform.smoothscale(sprite, (size, size))
