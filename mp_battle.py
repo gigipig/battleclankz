@@ -518,16 +518,20 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
                     if result.succeeded and result.data.get("extra_turn")
                     else local_id
                 )
-                # Suppress mirror MissesCleared when forwarding (see
-                # _broadcast_local_emits — the receiver computes
-                # mirror semantics from the primary).
+                # Suppress mirror MissesCleared when forwarding — the
+                # receiver computes mirror semantics from the primary
+                # emission (entity_id == actor) and the mirror would
+                # land on the receiver as entity_id == their local_id,
+                # which the bus handler treats as "I cleared misses on
+                # my own grid" (wrong).
+                from engine.events import event_to_dict
                 wire_events = [
                     e for e in events
                     if not (isinstance(e, MissesCleared)
                             and e.entity_id != opponent_id)
                 ]
                 peer.send(protocol.KIND_RESULT, {
-                    "events": [_event_envelope(e) for e in wire_events],
+                    "events": [event_to_dict(e) for e in wire_events],
                     "next_turn": int(next_turn),
                     "message": result.message,
                     "succeeded": bool(result.succeeded),
