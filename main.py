@@ -39,6 +39,11 @@ from entities.components import Player, Fleet, Name, IsNPC
 GOLD_PER_SINK = {2: 10, 3: 20, 4: 30, 5: 50}  # ship length -> gold reward
 NPC_TURN_DELAY_MS = 600  # milliseconds to pause before NPC shoots
 
+# Layered impact sounds — picked at random per resolved tile so consecutive
+# shots don't sound identical. Per-weapon firing sounds live on Item.sound.
+HIT_SFX_POOL = ("hit", "hit_a", "hit_boom", "hit_deep", "hit_huge", "hit_tearing")
+MISS_SFX_POOL = ("miss", "splash_a", "splash_b", "splash_c", "splash_wilhelm")
+
 # Powerup effects whose target tile is on the ENEMY grid, not own grid.
 ENEMY_TARGETED_POWERUPS = {"reveal_ship"}
 
@@ -497,11 +502,9 @@ def main() -> None:
                 stats["hits"] += 1
             if event.sunk_ship:
                 stats["sunk"] += 1
-        audio.play("shot_fire")
-        # Layer a random cannon boom for impact variety.
-        audio.play(random.choice(("cannon", "cannon2", "cannon3")))
-        # Which grid the splash/explosion lands on: player shooting → top (tracking),
-        # enemy shooting → bottom (own fleet).
+        # The weapon-fire sound is played once at the firing site (using
+        # selected_weapon.sound). on_shot fires once per resolved tile, so we
+        # only layer the splash/explosion impact here — not another fire boom.
         which = "top" if event.shooter_id == player_id else "bottom"
         shooter_streak = streak.setdefault(
             event.shooter_id, {"miss_since_sink": 0, "mult": 1.0},
@@ -509,7 +512,7 @@ def main() -> None:
 
         if event.hit:
             msg = f"{name} hits at {chr(65 + event.x)}{event.y + 1}!"
-            audio.play("hit")
+            audio.play(random.choice(HIT_SFX_POOL))
             renderer.spawn_effect("explosion", event.x, event.y, which, 500)
             if event.sunk_ship:
                 msg += f" {event.sunk_ship} SUNK!"
@@ -558,7 +561,7 @@ def main() -> None:
                 elif event.shooter_id == player_id:
                     npc_say("player_sunk" if event.sunk_ship else "player_hit")
         else:
-            audio.play("miss")
+            audio.play(random.choice(MISS_SFX_POOL))
             renderer.spawn_effect("splash", event.x, event.y, which, 350)
             renderer.add_message(f"{name} misses at {chr(65 + event.x)}{event.y + 1}.", (150, 150, 170))
             shooter_streak["miss_since_sink"] += 1
