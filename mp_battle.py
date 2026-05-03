@@ -1,29 +1,32 @@
-"""LAN 1v1 battleships — the minimum viable multiplayer loop.
+"""LAN 1v1 multiplayer over the unified Engine.
 
-Design goals, in order:
-  1. Reliable on a local network.
-  2. Tiny enough to debug with a print statement.
-  3. Reuse the existing renderer, grid, and actions — no new drawing.
+Both peers run their own ``engine.engine.Engine``. Each World has the
+same shape — one entity per player — and we agree on entity IDs at
+handshake time:
 
-Scope (MVP, intentionally small):
-  - 2 human players over TCP.
-  - Core rules only: place ships, alternate shots, hit/miss/sunk, victory.
-  - Rematch by pressing SPACE on both sides after a win.
-  - Gold earned on sinks persists across matches within the session.
-  - No items, chests, powerups, or AI — those can layer in later.
+  - entity 1 = host's player
+  - entity 2 = client's player
 
-Run:
-    python3 main.py --host                          # wait for a friend
-    python3 main.py --join 192.168.1.5              # connect to them
+So a serialized ``UseWeaponAction(entity_id=1, target_id=2, ...)``
+resolves to the same fleets on either side.
 
-Protocol (see network/protocol.py):
-    hello / welcome   — handshake with protocol version + content hash
-    placed            — "I've placed all my ships"
-    begin             — host signals battle start + first turn ('host'|'client')
-    shoot {x,y}       — turn-holder fires at the other grid
-    shot_result       — target reports {x,y,result,sunk_ship}
-    battle_over       — sender is defeated
-    rematch           — sender wants another round
+Wire protocol (network/protocol.py):
+  - HELLO / BYE   — control plane
+  - PLACED        — "I've finished placing all my ships"
+  - ACTION        — sender's intent. The peer that owns the *target* of
+                    the action runs it through their Engine, captures the
+                    resulting events, and sends them back as one RESULT
+                    frame. Self-targeted actions (Buy/Sell/Reroll/Place)
+                    don't cross the wire — each peer applies them locally.
+  - RESULT        — outcome of an applied action: events to replay on
+                    the requester's bus + whose turn is next.
+  - READY         — "I've finished shopping; bring on the next round."
+
+The engine's bus is also where audio + renderer subscribers hang, so the
+same handler set that solo uses fires here for free. The only MP-specific
+plumbing is mirroring grid mutations for events that arrived over the
+wire (the action ran on the peer's side, so this side needs to apply
+the local-grid side-effect by hand) — see ``_replay_remote_event``.
 """
 
 from __future__ import annotations
@@ -36,32 +39,53 @@ from typing import Optional
 import pygame
 
 from engine import data_loader
-from engine.game_state import StateStack, State
-from engine.grid import BattleGrid, TileState, load_ship_templates
-from engine.battle_renderer import BattleRenderer
+from engine.actions import (
+    PlaceShipAction, PlaceChestAction, BuyAction, SellAction,
+    RerollShopAction, UseWeaponAction,
+)
 from engine.audio import load_all_audio, MUSIC_END_EVENT
+from engine.battle_renderer import BattleRenderer
+from engine.engine import Engine
+from engine.events import (
+    BattleOver, ChestRevealed, MissesCleared, ShotFired,
+)
+from engine.grid import BattleGrid, TileState, load_ship_templates
+from engine.items import (
+    Currency, Inventory, get_shop_items, load_item_catalog, roll_chest_loot,
+)
+
+from entities.components import Fleet, Name, Player
+
+from network import protocol
+from network.peer import (
+    DEFAULT_PORT, Peer, client_connect, host_listen, local_ip_guess,
+)
 
 
-# Stored once by run_multiplayer so the placement/battle inner loops can
-# advance the battle playlist on MUSIC_END_EVENT without threading the
-# audio manager through every helper signature.
+# ---------------------------------------------------------------------------
+# Constants — kept in lockstep with main.py so MP feels identical to solo.
+# ---------------------------------------------------------------------------
+
+HIT_SFX_POOL = ("hit", "hit_a", "hit_boom", "hit_deep", "hit_huge", "hit_tearing")
+MISS_SFX_POOL = ("miss", "splash_a", "splash_b", "splash_c")
+GOLD_PER_MP_SINK = 25  # MP doesn't carry ship length; flat reward is fine
+
+# Stored once by run_multiplayer so the inner loops can advance the battle
+# playlist on MUSIC_END_EVENT without threading the audio manager through
+# every helper signature.
 _AUDIO = None
 
 
 def _drain_music_events() -> None:
-    """Advance the battle-music playlist if the current track ended."""
     if _AUDIO is None:
         return
     if pygame.event.get(MUSIC_END_EVENT):
         _AUDIO.advance_battle_music()
-from engine.items import Inventory, Currency, load_item_catalog
-
-from network import protocol
-from network.peer import Peer, DEFAULT_PORT, host_listen, client_connect, local_ip_guess
 
 
 # ---------------------------------------------------------------------------
-# Helpers: draw a simple "waiting" overlay
+# Wait/transition screens — minimal overlay so the player isn't staring
+# at a frozen window between phases.
 # ---------------------------------------------------------------------------
 
 def _draw_wait_screen(renderer: BattleRenderer, screen: pygame.Surface,
@@ -78,31 +102,267 @@ def _draw_wait_screen(renderer: BattleRenderer, screen: pygame.Surface,
     pygame.display.flip()
 
 
-def _pump_or_quit() -> bool:
-    """Drain pygame events; return True if the user asked to quit."""
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            return True
-        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-            return True
-    return False
-
-
 # ---------------------------------------------------------------------------
-# Placement — reuses the existing BattleRenderer.render_placement
+# Engine setup — both peers build the same World shape so wire-serialized
+# actions resolve to the same fleets on either side.
 # ---------------------------------------------------------------------------
 
-def _run_placement(
-    renderer: BattleRenderer,
-    screen: pygame.Surface,
-    templates: list,
-    peer: Peer,
-) -> Optional[BattleGrid]:
-    """Local player picks ship positions. Opponent's placement is their problem.
+def _build_engine(role: str, my_name: str, opp_name: str
+                  ) -> tuple[Engine, int, int]:
+    """Construct a per-peer Engine. Returns (engine, local_id, opponent_id).
 
-    Returns the filled BattleGrid, or None if the user quit or peer died.
+    Entity IDs are sequential from 1; whoever the host is gets id 1 and
+    the client gets id 2 on BOTH sides, so an Action serialized on one
+    peer references the same logical entities on the other.
     """
-    grid = BattleGrid()
+    engine = Engine()
+    world = engine.world
+
+    host_id = world.create_entity()
+    client_id = world.create_entity()
+    if role == "host":
+        local_id, opponent_id = host_id, client_id
+    else:
+        local_id, opponent_id = client_id, host_id
+
+    # Local entity — full player setup. Inventory and Currency live as
+    # components (per-entity) so BuyAction etc. resolve through the
+    # component path rather than the solo-only resource keys.
+    world.add_component(local_id, Player())
+    world.add_component(local_id, Name(name=my_name))
+    world.add_component(local_id, Fleet(grid=BattleGrid()))
+    world.add_component(local_id, Inventory())
+    world.add_component(local_id, Currency())
+
+    # Opponent placeholder — just enough for actions arriving from the
+    # peer (UseWeaponAction's shooter_grid lookup) to find a Fleet. The
+    # placeholder grid coincidentally mirrors the opponent's tracking
+    # state but we never render it.
+    world.add_component(opponent_id, Name(name=opp_name))
+    world.add_component(opponent_id, Fleet(grid=BattleGrid()))
+
+    return engine, local_id, opponent_id
+
+
+def _reset_round(engine: Engine, local_id: int, opponent_id: int) -> None:
+    """Fresh BattleGrids for both fleets; clear any per-round resources."""
+    local_fleet = engine.world.get_component(local_id, Fleet)
+    opp_fleet = engine.world.get_component(opponent_id, Fleet)
+    if local_fleet is not None:
+        local_fleet.grid = BattleGrid()
+        local_fleet.ships_placed = False
+    if opp_fleet is not None:
+        opp_fleet.grid = BattleGrid()
+        opp_fleet.ships_placed = False
+    engine.world.set_resource("shop_items", [])
+
+
+# ---------------------------------------------------------------------------
+# Bus subscribers — mirror solo's handlers so audio, log lines, gold, and
+# fade animations all light up exactly the same way in MP.
+# ---------------------------------------------------------------------------
+
+def _wire_subscribers(engine: Engine, renderer: BattleRenderer, audio,
+                      local_id: int, opponent_id: int, state: dict):
+    """Subscribe handlers to the local engine's bus, and return a
+    `replay_remote_event(event)` callable for the wire-receive path.
+
+    `state` carries the per-round mutables the loops need: ``battle_over``,
+    ``i_won``, ``stats``, ``streak``. Using a dict keeps the closure
+    surface flat instead of nesting yet more layers of nonlocal vars.
+
+    The returned `replay_remote_event` closes over `renderer`/`audio` so
+    opponent-side events arriving over the wire can mutate local-only
+    state (tracking grid, fade animation, log line) before firing on the
+    bus. We can't do this in a generic bus subscriber because some
+    MissesCleared cases (the local mirror emission) share `entity_id`
+    with the local-actor case and would double-clear our tracking.
+    """
+    streak: dict = state.setdefault("streak", {})
+    streak.setdefault(local_id, {"miss_since_sink": 0, "mult": 1.0})
+    streak.setdefault(opponent_id, {"miss_since_sink": 0, "mult": 1.0})
+    currency = engine.world.get_component(local_id, Currency)
+    inventory = engine.world.get_component(local_id, Inventory)
+
+    def on_shot(event: ShotFired) -> None:
+        coord = f"{chr(65 + event.x)}{event.y + 1}"
+        which = "top" if event.shooter_id == local_id else "bottom"
+        sk = streak.setdefault(
+            event.shooter_id, {"miss_since_sink": 0, "mult": 1.0},
+        )
+
+        if event.shooter_id == local_id:
+            stats = state.setdefault(
+                "stats", {"shots": 0, "hits": 0, "sunk": 0},
+            )
+            stats["shots"] += 1
+            if event.hit:
+                stats["hits"] += 1
+            if event.sunk_ship:
+                stats["sunk"] += 1
+
+        if event.hit:
+            audio.play_delayed(
+                random.choice(HIT_SFX_POOL), random.randint(100, 150),
+            )
+            renderer.spawn_effect("explosion", event.x, event.y, which, 500)
+            if event.sunk_ship:
+                audio.play("ship_sunk")
+                renderer.spawn_effect(
+                    "ship_sinking", event.x, event.y, which, 900,
+                )
+                clean = sk["miss_since_sink"] == 0
+                sk["mult"] = sk["mult"] + 0.2 if clean else 1.0
+                sk["miss_since_sink"] = 0
+                if event.shooter_id == local_id and currency is not None:
+                    gold = int(round(GOLD_PER_MP_SINK * sk["mult"]))
+                    currency.gold += gold
+                    audio.play("gold_collect")
+                    label = (
+                        f"Clean sink! +{gold} gold (x{sk['mult']:.1f})"
+                        if clean and sk["mult"] > 1.0
+                        else f"+{gold} gold!"
+                    )
+                    renderer.add_message(label, (255, 215, 0))
+                msg = (
+                    f"You sink {event.sunk_ship} at {coord}!"
+                    if event.shooter_id == local_id
+                    else f"{event.sunk_ship} SUNK at {coord}!"
+                )
+            else:
+                msg = (
+                    f"You hit at {coord}!"
+                    if event.shooter_id == local_id
+                    else f"Hit on your fleet at {coord}."
+                )
+            color = (255, 80, 60) if event.shooter_id == local_id else (230, 90, 90)
+            renderer.add_message(msg, color)
+        else:
+            audio.play_delayed(
+                random.choice(MISS_SFX_POOL), random.randint(100, 150),
+            )
+            renderer.spawn_effect("splash", event.x, event.y, which, 350)
+            who = "You" if event.shooter_id == local_id else "Opponent"
+            renderer.add_message(
+                f"{who} miss at {coord}.", (150, 150, 170),
+            )
+            sk["miss_since_sink"] += 1
+            sk["mult"] = 1.0
+
+    def on_chest(event: ChestRevealed) -> None:
+        audio.play("chest_reveal")
+        which = "top" if event.shooter_id == local_id else "bottom"
+        renderer.spawn_effect("chest_open", event.x, event.y, which, 700)
+        # Loot accrues to whoever shot at the chest. The owner of the
+        # grid (target side) sees the SFX/animation but no inventory
+        # change. Both sides locally roll loot only when they're the
+        # shooter, so the opponent can't pad your inventory.
+        if event.shooter_id != local_id or currency is None or inventory is None:
+            return
+        loot = roll_chest_loot()
+        kind = loot.get("type", "empty")
+        if kind == "gold":
+            amt = loot["amount"]
+            currency.gold += amt
+            audio.play("gold_collect")
+            renderer.add_message(f"Chest! +{amt} gold", (255, 215, 0))
+        elif kind == "dice":
+            amt = loot["amount"]
+            currency.liars_dice += amt
+            audio.play("chest_open")
+            renderer.add_message(f"Chest! +{amt} liar's dice", (255, 215, 0))
+        elif kind == "item":
+            item = loot["item"]
+            if inventory.add_item(item):
+                audio.play("chest_open")
+                renderer.add_message(
+                    f"Chest! Found: {item.name} ({item.rarity.value})",
+                    item.color,
+                )
+            else:
+                renderer.add_message(
+                    f"Chest held {item.name} but no empty slot — lost!",
+                    (200, 150, 50),
+                )
+        else:
+            renderer.add_message("Chest was empty...", (150, 150, 170))
+
+    def on_battle_over(event: BattleOver) -> None:
+        state["battle_over"] = True
+        state["i_won"] = (event.winner_id == local_id)
+        if state["i_won"]:
+            audio.play("victory")
+            audio.play_music("assets/music/victory.ogg", loops=0)
+        else:
+            audio.play("defeat")
+            audio.play_music("assets/music/defeat.ogg", loops=0)
+
+    def on_misses_cleared(event: MissesCleared) -> None:
+        # Only react to the actor=local case here. Opponent-actor
+        # MissesCleared events arrive over the wire and are handled in
+        # ``_replay_remote_event`` so we can mutate the local tracking
+        # grid (the action ran on the peer's side, not ours).
+        if event.entity_id != local_id or not event.tiles:
+            return
+        n = len(event.tiles)
+        renderer.start_miss_fade("own", list(event.tiles))
+        audio.play("whoosh")
+        renderer.add_message(
+            f"Fleet repositioned — {n} miss mark{'s' if n != 1 else ''} cleared.",
+            (90, 200, 230),
+        )
+
+    engine.bus.on(ShotFired, on_shot)
+    engine.bus.on(ChestRevealed, on_chest)
+    engine.bus.on(BattleOver, on_battle_over)
+    engine.bus.on(MissesCleared, on_misses_cleared)
+
+    def replay_remote_event(event) -> None:
+        """Apply local-side mutations for a wire-received event, then fire
+        it on the local bus so audio/renderer subscribers react.
+
+        The action that produced this event ran on the peer, so the
+        peer's World already saw the side-effects. Our World needs the
+        equivalent mutation by hand for anything the renderer reads
+        from grid state (tracking marks, miss-clear mirrors).
+        """
+        if isinstance(event, ShotFired) and event.shooter_id == local_id:
+            local_fleet = engine.world.get_component(local_id, Fleet)
+            if local_fleet is not None:
+                local_fleet.grid.tracking[event.y][event.x] = (
+                    TileState.HIT if event.hit else TileState.MISS
+                )
+        if isinstance(event, MissesCleared) and event.entity_id == opponent_id:
+            local_fleet = engine.world.get_component(local_id, Fleet)
+            if local_fleet is not None and event.tiles:
+                local_fleet.grid.clear_tracking_at(event.tiles)
+            n = len(event.tiles)
+            if n:
+                renderer.start_miss_fade("tracking", list(event.tiles))
+                audio.play("whoosh")
+                renderer.add_message(
+                    f"Enemy repositioned! {n} of your tracking "
+                    f"mark{'s' if n != 1 else ''} erased.",
+                    (240, 130, 90),
+                )
+        engine.emit(event)
+
+    return replay_remote_event
+
+
+# ---------------------------------------------------------------------------
+# Placement — local-only; we just notify the peer when we're done.
+# ---------------------------------------------------------------------------
+
+def _run_placement(engine: Engine, renderer: BattleRenderer,
+                   screen: pygame.Surface, peer: Peer,
+                   templates: list, local_id: int) -> bool:
+    """Local player picks ship positions. Returns False if quit/disconnect."""
+    fleet = engine.world.get_component(local_id, Fleet)
+    if fleet is None:
+        return False
+    grid = fleet.grid
+
     clock = pygame.time.Clock()
     selected_ship: Optional[int] = 0
     horizontal = True
@@ -110,39 +370,43 @@ def _run_placement(
     remote_ready = False
     local_ready = False
 
-    renderer.add_message("Place your ships (1-5 pick, R rotate, click to place)", (255, 255, 100))
+    renderer.add_message(
+        "Place your ships (1-5 pick, R rotate, click to place)",
+        (255, 255, 100),
+    )
 
     while True:
-        dt = clock.tick(60)
+        clock.tick(60)
         mx, my = pygame.mouse.get_pos()
         cursor = renderer.screen_to_grid(mx, my, "bottom")
 
         _drain_music_events()
 
-        # --- Network drain (remote may signal 'placed' at any moment) ---
         for kind, payload in peer.drain():
             if kind == protocol.KIND_PLACED:
                 remote_ready = True
-                renderer.add_message("Opponent has placed their ships.", (180, 200, 255))
+                renderer.add_message(
+                    "Opponent has placed their ships.", (180, 200, 255),
+                )
             elif kind == protocol.KIND_BYE:
-                return None
+                return False
         if not peer.connected:
             renderer.add_message("Opponent disconnected.", (230, 80, 80))
-            return None
+            return False
 
-        # --- Input ---
         place_flag = False
         rotate = 0
         cancel = False
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
-                return None
+                return False
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
-                    return None
+                    return False
                 if pygame.K_1 <= event.key <= pygame.K_5:
                     idx = event.key - pygame.K_1
-                    if idx < len(templates) and templates[idx].ship_id not in placed_ids:
+                    if (idx < len(templates)
+                            and templates[idx].ship_id not in placed_ids):
                         selected_ship = idx
                 if event.key == pygame.K_r:
                     rotate += 1
@@ -164,32 +428,38 @@ def _run_placement(
 
         if (place_flag and selected_ship is not None and cursor is not None
                 and not local_ready):
-            tmpl = templates[selected_ship]
-            if tmpl.ship_id not in placed_ids:
-                ship = grid.place_ship(tmpl, cursor[0], cursor[1], horizontal)
-                if ship is not None:
-                    placed_ids.append(tmpl.ship_id)
-                    renderer.add_message(f"Placed {tmpl.name}", (50, 200, 100))
-                    selected_ship = None
+            result, _events = engine.apply(PlaceShipAction(
+                entity_id=local_id, ship_index=selected_ship,
+                x=cursor[0], y=cursor[1], horizontal=horizontal,
+            ))
+            if result.succeeded:
+                placed_ids = [s.ship_id for s in grid.ships]
+                template = templates[selected_ship]
+                renderer.add_message(f"Placed {template.name}", (50, 200, 100))
+                selected_ship = None
 
-        # Auto-pick next unplaced ship unless all done.
         if selected_ship is None and not cancel:
             for i, t in enumerate(templates):
                 if t.ship_id not in placed_ids:
                     selected_ship = i
                     break
 
-        # All placed?
         if len(placed_ids) == len(templates) and not local_ready:
             local_ready = True
+            # Spawn our chests now that the fleet is placed; they'll be
+            # discoverable when the opponent shoots into MISS tiles.
+            engine.apply(PlaceChestAction(entity_id=local_id))
             if not peer.send(protocol.KIND_PLACED):
-                renderer.add_message("Failed to notify opponent.", (230, 80, 80))
-                return None
-            renderer.add_message("Waiting for opponent to finish placing...", (255, 255, 100))
+                renderer.add_message(
+                    "Failed to notify opponent.", (230, 80, 80),
+                )
+                return False
+            renderer.add_message(
+                "Waiting for opponent to finish placing...", (255, 255, 100),
+            )
 
-        # Both sides ready → we're done.
         if local_ready and remote_ready:
-            return grid
+            return True
 
         renderer.render_placement(
             screen, grid, templates,
@@ -199,167 +469,98 @@ def _run_placement(
 
 
 # ---------------------------------------------------------------------------
-# Battle — network-driven turn state
+# Battle — turn-based action exchange
 # ---------------------------------------------------------------------------
 
-def _run_battle(
-    renderer: BattleRenderer,
-    screen: pygame.Surface,
-    grid: BattleGrid,
-    peer: Peer,
-    my_turn_first: bool,
-    templates: list,
-    currency: Currency,
-    inventory: Inventory,
-) -> Optional[bool]:
-    """Run one network battle. Returns True on local victory, False on defeat,
-    None on disconnect / quit."""
+def _run_battle(engine: Engine, renderer: BattleRenderer,
+                screen: pygame.Surface, peer: Peer,
+                local_id: int, opponent_id: int,
+                state: dict, audio,
+                templates: list, replay_remote_event) -> Optional[bool]:
+    """Run one network battle. Returns True/False (won) or None on quit."""
     clock = pygame.time.Clock()
+    state["battle_over"] = False
+    state["i_won"] = False
 
-    my_turn = my_turn_first
-    awaiting_result = False    # we fired, waiting for peer to tell us the outcome
+    awaiting_result = False
     pending_shot: Optional[tuple[int, int]] = None
-    my_shots = 0
-    my_hits = 0
-    my_sinks = 0
     enemy_ships_left = sum(1 for _ in templates)
-    battle_over = False
-    i_won: Optional[bool] = None
-    # Gold is awarded on sinks. We don't know the opponent's ship lengths,
-    # so give a flat per-sink reward; can refine once the protocol carries
-    # ship length in shot_result.
-    GOLD_PER_MP_SINK = 25
+
+    fleet = engine.world.get_component(local_id, Fleet)
+    inventory = engine.world.get_component(local_id, Inventory)
+    currency = engine.world.get_component(local_id, Currency)
+    if fleet is None:
+        return None
+    grid = fleet.grid
 
     renderer.add_message(
-        "Your turn." if my_turn else "Opponent's turn.",
-        (255, 255, 100) if my_turn else (180, 180, 220),
+        "Your turn." if state["my_turn"] else "Opponent's turn.",
+        (255, 255, 100) if state["my_turn"] else (180, 180, 220),
     )
 
-    while not battle_over:
-        dt = clock.tick(60)
+    while not state["battle_over"]:
+        clock.tick(60)
         mx, my = pygame.mouse.get_pos()
         cursor = renderer.screen_to_grid(mx, my, "top")
 
         _drain_music_events()
 
-        # --- Network drain ---
         for kind, payload in peer.drain():
-            if kind == protocol.KIND_SHOOT and not my_turn:
-                # Opponent shoots at us; run receive_shot locally.
-                px, py = int(payload["x"]), int(payload["y"])
-                # Reject shots aimed at tiles the opponent has already resolved.
-                # Without this, a buggy or hostile peer can pass our turn back to
-                # us by re-shooting their own previous tiles.
-                if not grid.in_bounds(px, py) or grid.own[py][px] in (
-                    TileState.HIT, TileState.MISS,
-                ):
-                    peer.send(protocol.KIND_SHOT_RESULT, {
-                        "x": px, "y": py,
-                        "result": "invalid",
-                        "sunk_ship": "",
-                        "ships_left": grid.ships_remaining(),
-                    })
+            if kind == protocol.KIND_ACTION:
+                # Opponent fired at us. Apply locally → events fire on
+                # our bus (audio/renderer/grid state) → bundle the
+                # captured events back as a RESULT so the shooter can
+                # update their tracking + decide whose turn is next.
+                action = protocol.parse_action(payload)
+                result, events = engine.apply(action)
+                next_turn = (
+                    opponent_id
+                    if result.succeeded and result.data.get("extra_turn")
+                    else local_id
+                )
+                # Suppress mirror MissesCleared when forwarding (see
+                # _broadcast_local_emits — the receiver computes
+                # mirror semantics from the primary).
+                wire_events = [
+                    e for e in events
+                    if not (isinstance(e, MissesCleared)
+                            and e.entity_id != opponent_id)
+                ]
+                peer.send(protocol.KIND_RESULT, {
+                    "events": [_event_envelope(e) for e in wire_events],
+                    "next_turn": int(next_turn),
+                    "message": result.message,
+                    "succeeded": bool(result.succeeded),
+                })
+                if not result.succeeded:
                     renderer.add_message(
-                        "Ignored an invalid shot from opponent.", (200, 150, 50),
-                    )
-                    continue
-                result, sunk, _chest = grid.receive_shot(px, py)
-                ships_left = grid.ships_remaining()
-                if result == TileState.SHIELDED:
-                    peer.send(protocol.KIND_SHOT_RESULT, {
-                        "x": px, "y": py,
-                        "result": "shielded",
-                        "sunk_ship": "",
-                        "ships_left": ships_left,
-                    })
-                    # Shield absorbed → defender's turn now; mirror the miss path.
-                    renderer.add_message(
-                        f"Shield absorbed opponent's shot at {chr(65 + px)}{py + 1}.",
-                        (180, 200, 255),
-                    )
-                    my_turn = True
-                elif result == TileState.HIT:
-                    sunk_name = sunk.name if sunk else ""
-                    peer.send(protocol.KIND_SHOT_RESULT, {
-                        "x": px, "y": py,
-                        "result": "hit",
-                        "sunk_ship": sunk_name,
-                        "ships_left": ships_left,
-                    })
-                    coord = f"{chr(65 + px)}{py + 1}"
-                    if sunk_name:
-                        renderer.add_message(f"Your {sunk_name} was SUNK at {coord}!", (230, 90, 90))
-                    else:
-                        renderer.add_message(f"Hit on your fleet at {coord}.", (230, 90, 90))
-                    if grid.all_ships_sunk():
-                        peer.send(protocol.KIND_BATTLE_OVER, {})
-                        i_won = False
-                        battle_over = True
-                    # hit → opponent shoots again (my_turn stays False)
-                elif result == TileState.MISS:
-                    peer.send(protocol.KIND_SHOT_RESULT, {
-                        "x": px, "y": py,
-                        "result": "miss",
-                        "sunk_ship": "",
-                        "ships_left": ships_left,
-                    })
-                    renderer.add_message(
-                        f"Opponent missed at {chr(65 + px)}{py + 1}.",
-                        (150, 180, 210),
-                    )
-                    my_turn = True
-                else:
-                    # Unknown state we can't classify — surface it but keep playing.
-                    peer.send(protocol.KIND_SHOT_RESULT, {
-                        "x": px, "y": py,
-                        "result": "invalid",
-                        "sunk_ship": "",
-                        "ships_left": ships_left,
-                    })
-
-            elif kind == protocol.KIND_SHOT_RESULT and awaiting_result and pending_shot:
-                px, py = pending_shot
-                rres = payload.get("result", "miss")
-                sunk_name = payload.get("sunk_ship", "") or ""
-                # Opponent's ship count after this shot (legacy peers omit it).
-                if "ships_left" in payload:
-                    enemy_ships_left = int(payload["ships_left"])
-                if rres == "hit":
-                    grid.tracking[py][px] = TileState.HIT
-                    my_hits += 1
-                    coord = f"{chr(65 + px)}{py + 1}"
-                    if sunk_name:
-                        my_sinks += 1
-                        currency.gold += GOLD_PER_MP_SINK
-                        renderer.add_message(
-                            f"HIT! {sunk_name} SUNK! +{GOLD_PER_MP_SINK} gold",
-                            (255, 215, 0),
-                        )
-                    else:
-                        renderer.add_message(f"HIT at {coord}!", (255, 80, 60))
-                    # hit → keep turn
-                elif rres == "shielded":
-                    # Shot absorbed — tile stays UNKNOWN, turn passes.
-                    renderer.add_message("Shield absorbed your shot!", (180, 200, 255))
-                    my_turn = False
-                elif rres == "invalid":
-                    renderer.add_message(
-                        "Opponent rejected the shot — try a different tile.",
+                        f"Rejected opponent's shot: {result.message}",
                         (200, 150, 50),
                     )
-                else:
-                    grid.tracking[py][px] = TileState.MISS
-                    renderer.add_message(f"Miss at {chr(65 + px)}{py + 1}.",
-                                         (150, 150, 170))
-                    my_turn = False
+                # Update local turn state — opponent took their shot so
+                # if extra_turn=False, control swings back to us.
+                state["my_turn"] = (next_turn == local_id)
+
+            elif kind == protocol.KIND_RESULT:
+                # Response to our own action. Replay events on local
+                # bus (audio/renderer/tracking grid) and update turn.
+                from engine.events import event_from_dict
+                for env in payload.get("events", []):
+                    try:
+                        e = event_from_dict(env)
+                    except Exception:
+                        continue
+                    replay_remote_event(e)
+                next_turn = int(payload.get("next_turn", local_id))
+                if next_turn != -1:  # -1 = informational push, not a turn flip
+                    state["my_turn"] = (next_turn == local_id)
+                if not payload.get("succeeded", True):
+                    renderer.add_message(
+                        f"Shot rejected: {payload.get('message', '')}",
+                        (200, 150, 50),
+                    )
                 awaiting_result = False
                 pending_shot = None
-
-            elif kind == protocol.KIND_BATTLE_OVER:
-                # Opponent tells us they're defeated → we won.
-                if i_won is None:
-                    i_won = True
-                battle_over = True
 
             elif kind == protocol.KIND_BYE:
                 return None
@@ -368,7 +569,16 @@ def _run_battle(
             renderer.add_message("Opponent disconnected.", (230, 80, 80))
             return None
 
-        # --- Input ---
+        # Compute remaining ship counts for the HUD. Local count comes
+        # from our actual grid; opponent count we track by counting
+        # `sunk` events we've emitted as the shooter.
+        own_left = grid.ships_remaining()
+        # Each entry in state["stats"]["sunk"] is a ship we've sunk,
+        # so enemy_ships_left = total_templates - sunk_count.
+        sunk_count = state.get("stats", {}).get("sunk", 0)
+        enemy_ships_left = max(0, len(templates) - sunk_count)
+
+        # --- Local input — only on our turn, only if not waiting on a result ---
         shot_coord: Optional[tuple[int, int]] = None
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -376,28 +586,32 @@ def _run_battle(
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                 return None
             if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
-                    and my_turn and not awaiting_result):
+                    and state["my_turn"] and not awaiting_result):
                 gc = renderer.screen_to_grid(event.pos[0], event.pos[1], "top")
                 if gc is not None and grid.tracking[gc[1]][gc[0]] == TileState.UNKNOWN:
                     shot_coord = gc
 
         if shot_coord is not None:
             px, py = shot_coord
-            if peer.send(protocol.KIND_SHOOT, {"x": px, "y": py}):
+            audio.play("cannon")
+            action = UseWeaponAction(
+                entity_id=local_id, target_id=opponent_id,
+                x=px, y=py, weapon_id="standard_shot",
+            )
+            if peer.send(protocol.KIND_ACTION, action.to_dict()):
                 awaiting_result = True
                 pending_shot = (px, py)
-                my_shots += 1
                 renderer.add_message(
-                    f"You fire at {chr(65 + px)}{py + 1}...", (220, 220, 230),
+                    f"You fire at {chr(65 + px)}{py + 1}...",
+                    (220, 220, 230),
                 )
             else:
                 renderer.add_message("Send failed.", (230, 80, 80))
 
-        # --- Render ---
         renderer.render_battle(
             screen, grid, cursor,
-            my_turn and not awaiting_result,
-            grid.ships_remaining(),
+            state["my_turn"] and not awaiting_result,
+            own_left,
             enemy_ships_left,
             inventory=inventory,
             currency=currency,
@@ -406,75 +620,122 @@ def _run_battle(
             awaiting_target=False,
         )
 
-    return i_won
+    return state["i_won"]
 
 
 # ---------------------------------------------------------------------------
-# Rematch screen
+# Shop — between rounds. Each peer rolls + spends locally; press SPACE
+# to signal READY and wait for the opponent.
 # ---------------------------------------------------------------------------
 
-def _rematch_prompt(
-    renderer: BattleRenderer,
-    screen: pygame.Surface,
-    peer: Peer,
-    won: bool,
-) -> bool:
-    """Show victory/defeat + 'SPACE for rematch, ESC to quit'.
-    Returns True if both sides want a rematch, False to exit."""
+def _run_shop(engine: Engine, renderer: BattleRenderer,
+              screen: pygame.Surface, peer: Peer,
+              local_id: int, audio) -> Optional[bool]:
+    """Local shop loop. Returns True to continue to next round, None on quit."""
     clock = pygame.time.Clock()
-    i_want = False
-    remote_wants = False
+
+    # Roll a fresh shop and stash it on the local engine. BuyAction reads
+    # `shop_items` from its world, so this is all the wiring needed.
+    shop = get_shop_items(random.randint(3, 4))
+    engine.world.set_resource("shop_items", shop)
+
+    inventory = engine.world.get_component(local_id, Inventory)
+    currency = engine.world.get_component(local_id, Currency)
+    if inventory is None or currency is None:
+        return True
+
+    # Free dice on round transition — same gesture as the solo loop
+    # (Phase A6). Encourages reroll experimentation.
+    currency.liars_dice += 1
+    renderer.add_message("Lucky Dice +1", (255, 215, 0))
+
+    local_ready = False
+    remote_ready = False
+
     while True:
         clock.tick(60)
-        for kind, payload in peer.drain():
-            if kind == protocol.KIND_REMATCH:
-                remote_wants = True
+        mx, my = pygame.mouse.get_pos()
+        _drain_music_events()
+
+        for kind, _payload in peer.drain():
+            if kind == protocol.KIND_READY:
+                remote_ready = True
             elif kind == protocol.KIND_BYE:
-                return False
+                return None
         if not peer.connected:
-            return False
+            return None
 
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                return False
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    peer.send(protocol.KIND_BYE, {})
-                    return False
-                if event.key == pygame.K_SPACE and not i_want:
-                    i_want = True
-                    peer.send(protocol.KIND_REMATCH, {})
+        hover = renderer.shop_card_at(mx, my, len(shop))
 
-        if i_want and remote_wants:
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT:
+                return None
+            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
+                peer.send(protocol.KIND_BYE, {})
+                return None
+            if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 3:
+                # Right-click own slot in shop → sell.
+                if hasattr(renderer, "_shop_inv_rects"):
+                    for i, rect in enumerate(renderer._shop_inv_rects):
+                        if rect.collidepoint(ev.pos):
+                            res, _ = engine.apply(SellAction(
+                                entity_id=local_id, slot_index=i,
+                            ))
+                            color = (255, 215, 0) if res.succeeded else (200, 50, 50)
+                            renderer.add_message(res.message, color)
+                            if res.succeeded:
+                                audio.play("gold_collect")
+                            break
+            if ev.type == pygame.KEYDOWN:
+                buy_idx = None
+                if pygame.K_1 <= ev.key <= pygame.K_5:
+                    buy_idx = ev.key - pygame.K_1
+                if buy_idx is not None and buy_idx < len(shop):
+                    item = shop[buy_idx]  # for color hint pre-buy
+                    res, _ = engine.apply(BuyAction(
+                        entity_id=local_id, shop_index=buy_idx,
+                    ))
+                    color = item.color if res.succeeded else (200, 50, 50)
+                    renderer.add_message(res.message, color)
+                    if res.succeeded:
+                        audio.play("shop_buy")
+                if ev.key == pygame.K_d and currency.liars_dice > 0:
+                    res, _ = engine.apply(RerollShopAction(
+                        entity_id=local_id, count=random.randint(3, 4),
+                    ))
+                    if res.succeeded:
+                        shop = engine.world.get_resource("shop_items")
+                        audio.play("shop_reroll")
+                        renderer.add_message(res.message, (255, 215, 0))
+                    else:
+                        renderer.add_message(res.message, (200, 50, 50))
+                if ev.key == pygame.K_SPACE and not local_ready:
+                    local_ready = True
+                    peer.send(protocol.KIND_READY, {})
+                    renderer.add_message(
+                        "Ready — waiting for opponent...", (90, 200, 230),
+                    )
+
+        renderer.render_shop(
+            screen, shop, currency, inventory, hover, mouse_pos=(mx, my),
+        )
+
+        if local_ready and remote_ready:
             return True
-
-        renderer.render_game_over(screen, won, stats=None)
-        # Add a small overlay for rematch state.
-        from engine.battle_renderer import COLORS
-        msg = ("Waiting for opponent..." if i_want
-               else "SPACE = rematch   ESC = quit")
-        if remote_wants and not i_want:
-            msg = "Opponent wants a rematch! Press SPACE."
-        surf = renderer.font.render(msg, True, COLORS["cursor"])
-        screen.blit(surf, (renderer.win_w // 2 - surf.get_width() // 2,
-                           renderer.win_h - 40))
-        pygame.display.flip()
 
 
 # ---------------------------------------------------------------------------
-# Top-level entrypoints
+# Top-level entrypoint
 # ---------------------------------------------------------------------------
 
 def run_multiplayer(role: str, host_addr: Optional[str] = None,
-                    port: int = DEFAULT_PORT, name: Optional[str] = None) -> int:
+                    port: int = DEFAULT_PORT,
+                    name: Optional[str] = None) -> int:
     """role is 'host' or 'join'. Returns process exit code."""
-    # Refuse privileged ports up front. Binding below 1024 needs root, and
-    # running the game as root usually breaks PulseAudio / home-dir access.
     if not (1024 <= port <= 65535):
         print(
-            f"[mp] port {port} is out of range — pick something between 1024 and 65535\n"
-            f"     (ports below 1024 require root, which breaks audio and user config).\n"
-            f"     example: python3 main.py --host 5565",
+            f"[mp] port {port} out of range — pick 1024-65535\n"
+            f"     (lower ports require root, which breaks audio/config).",
             flush=True,
         )
         return 2
@@ -491,15 +752,13 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
     global _AUDIO
     _AUDIO = audio
 
-    # Announce & connect
+    # --- Connect ---
     if role == "host":
         ip = local_ip_guess()
         _draw_wait_screen(
-            renderer, screen,
-            "HOSTING",
+            renderer, screen, "HOSTING",
             f"Share {ip}:{port} with your opponent",
         )
-        # Briefly allow pygame to render that screen before the blocking accept.
         pygame.event.pump()
         try:
             peer = host_listen(port)
@@ -518,7 +777,7 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
             time.sleep(2.5)
             return 1
 
-    # Handshake
+    # --- Handshake ---
     seed = random.randint(0, 1_000_000)
     my_name = (name or "").strip() or role
     content_hash = data_loader.content_hash()
@@ -528,7 +787,6 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
         "content_hash": content_hash,
         "seed": seed,
     })
-    # Wait briefly for the peer's hello so we can verify versions.
     remote_hello = None
     deadline = time.monotonic() + 10.0
     while remote_hello is None and time.monotonic() < deadline:
@@ -537,6 +795,7 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
                 remote_hello = payload
                 break
             elif kind == protocol.KIND_BYE:
+                peer.close()
                 return 1
         if not peer.connected:
             _draw_wait_screen(renderer, screen, "DISCONNECTED", "")
@@ -560,11 +819,8 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
         peer.close()
         return 1
 
-    # Warn (don't reject) when data files differ. The hash covers every field
-    # in data/*.json — including sounds, descriptions, droprates — so a tiny
-    # balance tweak on one machine used to kill LAN play. Real desyncs (ship
-    # lengths, weapon effects) tend to surface as visible bugs anyway, so
-    # during active dev a warning is more useful than a hard block.
+    # Soft check (warning, not block) on data hash — see Tony Bingus's
+    # earlier fix. Tiny balance tweaks shouldn't kill LAN play.
     remote_hash = remote_hello.get("content_hash")
     if remote_hash and remote_hash != content_hash:
         print(
@@ -578,13 +834,10 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
         )
         time.sleep(1.2)
 
-    # Label the opponent using their declared name.
     opponent_name = str(remote_hello.get("player_name") or "Opponent")
-    renderer.new_enemy_portrait()
-    renderer.set_enemy_label(opponent_name, "")
-
-    # Host decides turn order: whoever's seed is higher goes first. Ties → host.
     their_seed = int(remote_hello.get("seed") or 0)
+
+    # First-turn rule: higher seed goes first; tie → host.
     if seed > their_seed:
         my_turn_first = True
     elif seed < their_seed:
@@ -592,31 +845,62 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
     else:
         my_turn_first = (role == "host")
 
-    # Persistent session state
-    currency = Currency()
-    inventory = Inventory()
+    # --- Build engine + wire subscribers ---
+    engine, local_id, opponent_id = _build_engine(role, my_name, opponent_name)
+    engine.world.set_resource("ship_templates", templates)
+
+    renderer.set_enemy_label(opponent_name, "")
+    renderer.new_enemy_portrait()
+
+    state: dict = {
+        "battle_over": False,
+        "i_won": False,
+        "my_turn": my_turn_first,
+        "stats": {"shots": 0, "hits": 0, "sunk": 0},
+    }
+    replay_remote_event = _wire_subscribers(
+        engine, renderer, audio, local_id, opponent_id, state,
+    )
 
     audio.play_battle_music()
 
     while True:
+        # Per-round reset (fresh grids, fresh stats for this match).
+        # `my_turn_first` is tracked separately from `state["my_turn"]`
+        # because the in-battle value flips on hit/miss; we need the
+        # original to seed the next round and to alternate fairly.
+        _reset_round(engine, local_id, opponent_id)
+        state["stats"] = {"shots": 0, "hits": 0, "sunk": 0}
+        state["streak"] = {
+            local_id: {"miss_since_sink": 0, "mult": 1.0},
+            opponent_id: {"miss_since_sink": 0, "mult": 1.0},
+        }
+        state["my_turn"] = my_turn_first
+
         # --- Placement ---
-        grid = _run_placement(renderer, screen, templates, peer)
-        if grid is None:
+        if not _run_placement(engine, renderer, screen, peer, templates, local_id):
             peer.close()
             return 0
 
         # --- Battle ---
         won = _run_battle(
-            renderer, screen, grid, peer,
-            my_turn_first, templates, currency, inventory,
+            engine, renderer, screen, peer,
+            local_id, opponent_id, state, audio, templates,
+            replay_remote_event,
         )
         if won is None:
             peer.close()
             return 0
-        audio.play("victory" if won else "defeat")
 
-        # --- Rematch ---
-        if not _rematch_prompt(renderer, screen, peer, won):
+        # Brief game-over banner so the shop doesn't yank focus.
+        renderer.render_game_over(screen, won, stats=state.get("stats"))
+        time.sleep(1.6)
+        # Bring battle music back for the shop to keep ambience alive.
+        audio.play_battle_music()
+
+        # --- Shop between rounds ---
+        cont = _run_shop(engine, renderer, screen, peer, local_id, audio)
+        if cont is None:
             peer.close()
             return 0
 
@@ -629,23 +913,11 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
 # ---------------------------------------------------------------------------
 
 def parse_mp_args(argv: list[str]) -> Optional[tuple[str, Optional[str], int, Optional[str]]]:
-    """Return (role, host, port, name) if argv asks for MP, else None.
-
-    Accepted forms:
-        --host
-        --host 5565
-        --join 192.168.1.5
-        --join 192.168.1.5:5565
-
-    Optional anywhere after the role:
-        --name <username>
-    """
+    """Return (role, host, port, name) if argv asks for MP, else None."""
     if not argv:
         return None
     args = list(argv)
 
-    # Pull out --name (and its value) wherever it sits in the arg list,
-    # so it composes with --host / --join in either order.
     name: Optional[str] = None
     for i, a in enumerate(args):
         if a == "--name" and i + 1 < len(args):
@@ -684,7 +956,10 @@ def parse_mp_args(argv: list[str]) -> Optional[tuple[str, Optional[str], int, Op
 if __name__ == "__main__":
     parsed = parse_mp_args(sys.argv[1:])
     if parsed is None:
-        print("usage: python3 mp_battle.py --host [port] | --join HOST[:port] [--name NAME]")
+        print(
+            "usage: python3 mp_battle.py --host [port] | "
+            "--join HOST[:port] [--name NAME]"
+        )
         sys.exit(2)
     role, host, port, name = parsed
     sys.exit(run_multiplayer(role, host, port, name=name))

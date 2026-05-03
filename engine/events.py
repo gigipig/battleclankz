@@ -154,9 +154,46 @@ class Cancelled(Event):
 
 
 # ---------------------------------------------------------------------------
+# Event serialization — same shape as Action.to_dict so the multiplayer
+# host can broadcast captured events to clients without each event class
+# knowing about the wire format.
+# ---------------------------------------------------------------------------
+
+_EVENT_REGISTRY: dict[str, Type[Event]] = {}
+
+
+def register_event(cls: Type[Event]) -> Type[Event]:
+    """Decorator: mark an Event subclass as wire-serializable."""
+    _EVENT_REGISTRY[cls.__name__] = cls
+    return cls
+
+
+def event_to_dict(event: Event) -> dict:
+    """Serialize an event to a JSON-safe envelope `{type, fields}`."""
+    from dataclasses import asdict
+    return {"type": event.__class__.__name__, "fields": asdict(event)}
+
+
+def event_from_dict(payload: dict) -> Event:
+    """Rebuild an Event from a `to_dict()` envelope. Raises on unknown type."""
+    type_name = payload.get("type")
+    fields = payload.get("fields") or {}
+    cls = _EVENT_REGISTRY.get(type_name)
+    if cls is None:
+        raise ValueError(f"Unknown event type: {type_name!r}")
+    return cls(**fields)
+
+
+def registered_events() -> dict[str, Type[Event]]:
+    """Read-only view of the event registry (name -> class)."""
+    return dict(_EVENT_REGISTRY)
+
+
+# ---------------------------------------------------------------------------
 # Battleships events
 # ---------------------------------------------------------------------------
 
+@register_event
 @dataclass
 class ShipPlaced(Event):
     entity_id: int = 0
@@ -166,6 +203,7 @@ class ShipPlaced(Event):
     horizontal: bool = True
 
 
+@register_event
 @dataclass
 class ShotFired(Event):
     shooter_id: int = 0
@@ -176,12 +214,14 @@ class ShotFired(Event):
     sunk_ship: str = ""  # ship name if sunk, empty otherwise
 
 
+@register_event
 @dataclass
 class AllShipsPlaced(Event):
     """Fired when all players have finished placing ships."""
     pass
 
 
+@register_event
 @dataclass
 class ChestRevealed(Event):
     """A hidden chest was found when a shot missed on that tile."""
@@ -190,6 +230,7 @@ class ChestRevealed(Event):
     y: int = 0
 
 
+@register_event
 @dataclass
 class PowerupUsed(Event):
     """A player used a powerup — all players are notified (but not the details)."""
@@ -197,12 +238,14 @@ class PowerupUsed(Event):
     powerup_name: str = ""
 
 
+@register_event
 @dataclass
 class BattleOver(Event):
     winner_id: int = 0
     loser_id: int = 0
 
 
+@register_event
 @dataclass
 class MissesCleared(Event):
     """Movement or repair effect erased MISS markers from a fleet's view.

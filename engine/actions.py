@@ -542,27 +542,41 @@ class UseWeaponAction(Action):
 # Shop / economy actions
 # ---------------------------------------------------------------------------
 #
-# These mutate the player's inventory and currency resources rather than any
-# component on the player entity. `entity_id` still identifies the player so
-# the same envelope works once we have multiplayer shops.
+# Per-entity inventory/currency (component on the entity) takes precedence
+# over the legacy single-player resource keys. Solo still uses resources;
+# multiplayer attaches Inventory/Currency components to each player so two
+# fleets coexist in one World without colliding.
+
+def _inventory_for(world: "World", entity_id: int):
+    """Resolve this entity's Inventory — component first, resource fallback."""
+    from engine.items import Inventory
+    inv = world.get_component(entity_id, Inventory)
+    if inv is not None:
+        return inv
+    return world.get_resource("player_inventory")
+
+
+def _currency_for(world: "World", entity_id: int):
+    """Resolve this entity's Currency — component first, resource fallback."""
+    from engine.items import Currency
+    cur = world.get_component(entity_id, Currency)
+    if cur is not None:
+        return cur
+    return world.get_resource("player_currency")
+
 
 @register_action
 @dataclass
 class BuyAction(Action):
-    """Spend gold to add `shop_items[shop_index]` into the player's inventory.
-
-    Server-authoritative shape: when MP shops land, the host validates the
-    price/inventory state before mutating, then broadcasts the resulting
-    inventory delta to the buyer.
-    """
+    """Spend gold to add `shop_items[shop_index]` into the player's inventory."""
     shop_index: int = 0
 
     def execute(self, world: World, bus: EventBus) -> ActionResult:
         from engine.items import get_shop_price
 
         shop = world.get_resource("shop_items") or []
-        inventory = world.get_resource("player_inventory")
-        currency = world.get_resource("player_currency")
+        inventory = _inventory_for(world, self.entity_id)
+        currency = _currency_for(world, self.entity_id)
         if shop is None or inventory is None or currency is None:
             return ActionResult.failure("Shop state missing")
         if not (0 <= self.shop_index < len(shop)):
@@ -591,8 +605,8 @@ class SellAction(Action):
     def execute(self, world: World, bus: EventBus) -> ActionResult:
         from engine.items import get_shop_price
 
-        inventory = world.get_resource("player_inventory")
-        currency = world.get_resource("player_currency")
+        inventory = _inventory_for(world, self.entity_id)
+        currency = _currency_for(world, self.entity_id)
         if inventory is None or currency is None:
             return ActionResult.failure("Player state missing")
         if not (0 <= self.slot_index < len(inventory.slots)):
@@ -618,7 +632,7 @@ class RerollShopAction(Action):
     def execute(self, world: World, bus: EventBus) -> ActionResult:
         from engine.items import get_shop_items
 
-        currency = world.get_resource("player_currency")
+        currency = _currency_for(world, self.entity_id)
         if currency is None:
             return ActionResult.failure("Player state missing")
         if currency.liars_dice <= 0:
