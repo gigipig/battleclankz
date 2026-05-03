@@ -162,7 +162,7 @@ def load_all_audio() -> AudioManager:
     sfx_map = {
         "shot_fire": "assets/sfx/halflife1weapons/valve/sound/weapons/dbarrel1.wav",
         "hit": "assets/sfx/invaders-damage.ogg",
-        "ship_sunk": "assets/sfx/scifi-deconstruct.ogg",
+        "ship_sunk": "assets/sfx/ship_sunk.ogg",
         "chest_reveal": "assets/sfx/space-phazer-annoying.ogg",
         "chest_open": "assets/sfx/space-blob-open.ogg",
         "ui_click": "assets/sfx/weird-beep.ogg",

@@ -663,7 +663,14 @@ def _run_shop(engine: Engine, renderer: BattleRenderer,
 
         for kind, _payload in peer.drain():
             if kind == protocol.KIND_READY:
-                remote_ready = True
+                if not remote_ready:
+                    remote_ready = True
+                    msg = (
+                        "Opponent ready — waiting for you to press SPACE."
+                        if not local_ready
+                        else "Opponent ready — starting next round."
+                    )
+                    renderer.add_message(msg, (180, 200, 255))
             elif kind == protocol.KIND_BYE:
                 return None
         if not peer.connected:
