@@ -1,19 +1,20 @@
-"""Battleships renderer — draws grids, ships, shots, and HUD.
+"""Battleships renderer — sci-fi command-deck UI built on engine.layout.
 
 Layout (battle phase):
-  +-------------------------+
-  |     ENEMY WATERS        |
-  |  A B C D E F G H I J   |
-  |  [tracking grid 10x10] |  <-- your hits/misses on the enemy
-  +-------------------------+
-  +-------------------------+
-  |     YOUR FLEET          |
-  |  A B C D E F G H I J   |
-  |  [own grid 10x10]      |  <-- your ships + enemy hits/misses on you
-  +-------------------------+
-  [HUD / messages]
+  +-----------------+ +----------+
+  |  ENEMY WATERS   | | TURN N   |
+  |   tracking 10x10| | NPC      |
+  +-----------------+ | POWERUPS |
+  +-----------------+ | INVENTORY|
+  |  YOUR FLEET     | | WEAPON   |
+  |   own 10x10     | | LOG      |
+  +-----------------+ +----------+
+  | CMD | HP | SHD | STATUS | [END][PWR][RET][OPT] |
+  +-------------------------------------------------+
 
-During placement phase, own grid is centered with ship roster beside it.
+All positioning comes from `engine.layout.compute_layout(win_w, win_h)`.
+The window is RESIZABLE; `on_resize(w, h)` recomputes layout and re-bakes
+water tiles at the new cell size.
 """
 
 from __future__ import annotations
@@ -23,39 +24,39 @@ from typing import TYPE_CHECKING
 
 import pygame
 
-from engine.grid import BattleGrid, TileState, GRID_SIZE, Ship
+from engine.grid import BattleGrid, TileState, GRID_SIZE
+from engine import layout as layoutmod
+from engine import theme as th
 
 if TYPE_CHECKING:
-    from engine.ecs import World
     from engine.items import Inventory, Currency, Item
 
 
 # ---------------------------------------------------------------------------
-# Colors
+# Backward-compat color dict (still consumed by mp_battle.py)
 # ---------------------------------------------------------------------------
 
 COLORS = {
-    "bg": (15, 25, 40),
-    "water": (30, 60, 90),
-    "water_light": (40, 75, 110),
+    "bg": th.BG_DEEP,
+    "water": th.WATER_DARK,
+    "water_light": th.WATER_LIGHT,
     "ship": (140, 140, 150),
-    "hit": (200, 50, 50),
-    "miss": (100, 100, 120),
+    "hit": th.ACCENT_PINK,
+    "miss": th.ACCENT_CYAN,
     "sunk": (120, 30, 30),
-    "grid_line": (50, 80, 110),
-    "label": (150, 180, 210),
-    "cursor": (255, 255, 100),
-    "text": (220, 220, 230),
-    "text_dim": (120, 130, 150),
-    "hit_marker": (255, 80, 60),
-    "miss_marker": (150, 150, 170),
-    "hud_bg": (20, 30, 50),
+    "grid_line": th.GRID_LINE_DIM,
+    "label": th.TEXT_DIM,
+    "cursor": th.ACCENT_PINK,
+    "text": th.TEXT,
+    "text_dim": th.TEXT_DIM,
+    "hit_marker": th.ACCENT_PINK,
+    "miss_marker": th.ACCENT_CYAN,
+    "hud_bg": th.PANEL_BG_DARK,
 }
 
 COLUMN_LABELS = "ABCDEFGHIJ"
 
 
-# Maps item.item_id → icon sprite key. Fallback to first-letter badge if missing.
 ITEM_ICON: dict[str, str] = {
     "standard_shot": "weapon_standard",
     "scatter_shot": "weapon_scatter",
@@ -90,7 +91,7 @@ NPC_PORTRAITS = [
 
 
 class Effect:
-    """Transient on-screen effect: a sprite drawn at a grid cell for N ms."""
+    """Transient on-screen sprite drawn at a grid cell for N ms."""
 
     __slots__ = ("sprite_key", "col", "row", "which", "remaining_ms")
 
@@ -106,84 +107,101 @@ class Effect:
 # Renderer
 # ---------------------------------------------------------------------------
 
+DEFAULT_WIN_W = 1280
+DEFAULT_WIN_H = 800
+
+
 class BattleRenderer:
-    """Renders the battleships game."""
+    """Renders the battleships game. Layout-driven, resolution-independent."""
 
-    def __init__(
-        self,
-        cell_size: int = 40,
-        grid_size: int = GRID_SIZE,
-        padding: int = 20,
-        hud_height: int = 100,
-        grid_gap: int = 16,
-    ) -> None:
-        self.cell = cell_size
-        self.grid_n = grid_size
-        self.padding = padding
-        self.hud_height = hud_height
-        self.grid_gap = grid_gap
-        self.label_margin = 28  # space for row/column labels
-        self.title_height = 26  # space for grid title text
-        self.side_panel_w = 280
+    def __init__(self) -> None:
+        # Initial dimensions; the window can be resized at runtime.
+        self.layout = layoutmod.compute_layout(DEFAULT_WIN_W, DEFAULT_WIN_H)
 
-        # Grid pixel dimensions
-        self.grid_px = grid_size * cell_size
-
-        # Window dimensions — stacked vertically
-        # [pad] [title+labels+grid] [gap] [title+labels+grid] [pad] [hud]
-        grid_block = self.title_height + self.label_margin + self.grid_px
-        self.win_w = self.padding + self.label_margin + self.grid_px + self.padding + self.side_panel_w
-        self.win_h = self.padding + grid_block + self.grid_gap + grid_block + self.padding + self.hud_height
-
-        # Grid origins: (x, y) of top-left cell (after labels/title)
-        grid_x = self.padding + self.label_margin
-        self.top_origin = (grid_x, self.padding + self.title_height + self.label_margin)
-        self.bottom_origin = (grid_x, self.padding + grid_block + self.grid_gap + self.title_height + self.label_margin)
-
-        # Side panel x position (right of grid)
-        self.side_panel_x = self.padding + self.label_margin + self.grid_px + self.padding
-
-        # Fonts (initialized on init_display)
-        self.font: pygame.font.Font | None = None
-        self.font_small: pygame.font.Font | None = None
-        self.font_large: pygame.font.Font | None = None
-
-        # Message log
-        self.messages: list[tuple[str, tuple[int, int, int]]] = []
-        self.max_messages = 3
-
-        # Sprite cache
+        # Sprite + log state
         self._sprites: dict[str, pygame.Surface] = {}
-
-        # Active transient effects (explosions, splashes, etc.)
         self._effects: list[Effect] = []
+        self.messages: list[tuple[str, tuple[int, int, int]]] = []
+        self.max_messages = 8  # plan: expand from 3 → 8
 
-        # Portrait assigned to the current enemy (chosen on first draw)
+        # Enemy/NPC display info
         self._enemy_portrait: str | None = None
         self._enemy_name: str = ""
         self._enemy_difficulty: str = ""
 
+        # Click-target rects (set by render_battle so input can hit-test)
+        self._inv_slot_rects: list[pygame.Rect] = []
+        self._inv_items: list[object | None] = []
+        self._powerup_slot_rects: list[pygame.Rect] = []
+        self._powerup_items: list[object | None] = []
+        self._button_rects: dict[str, pygame.Rect] = {}
+
+    # ------------------------------------------------------------------
+    # Backward-compat shims (mp_battle.py + main.py still read these)
+    # ------------------------------------------------------------------
+
+    @property
+    def cell(self) -> int:
+        return self.layout.cell_size
+
+    @property
+    def grid_n(self) -> int:
+        return GRID_SIZE
+
+    @property
+    def win_w(self) -> int:
+        return self.layout.win_w
+
+    @property
+    def win_h(self) -> int:
+        return self.layout.win_h
+
+    @property
+    def top_origin(self) -> tuple[int, int]:
+        return self.layout.enemy_origin
+
+    @property
+    def bottom_origin(self) -> tuple[int, int]:
+        return self.layout.own_origin
+
+    @property
+    def side_panel_x(self) -> int:
+        return self.layout.turn_panel.x
+
+    @property
+    def font(self) -> pygame.font.Font:
+        return th.Fonts.body
+
+    @property
+    def font_small(self) -> pygame.font.Font:
+        return th.Fonts.mono_small
+
+    @property
+    def font_large(self) -> pygame.font.Font:
+        return th.Fonts.title
+
+    # ------------------------------------------------------------------
+    # Display init / resize
+    # ------------------------------------------------------------------
+
     def init_display(self) -> pygame.Surface:
-        """Create the pygame window."""
-        screen = pygame.display.set_mode((self.win_w, self.win_h))
+        screen = pygame.display.set_mode(
+            (self.layout.win_w, self.layout.win_h),
+            pygame.RESIZABLE,
+        )
         pygame.display.set_caption("Clankship")
-        pygame.font.init()
+        th.Fonts.init()
+        self._load_sprites()
+        return screen
 
-        # Try custom pixel font, fall back to system monospace
-        font_path = "assets/fonts/main.ttf"
-        bold_path = "assets/fonts/main_bold.ttf"
-        if os.path.exists(font_path):
-            self.font = pygame.font.Font(font_path, 14)
-            self.font_small = pygame.font.Font(font_path, 12)
-            if os.path.exists(bold_path):
-                self.font_large = pygame.font.Font(bold_path, 20)
-            else:
-                self.font_large = pygame.font.Font(font_path, 20)
-        else:
-            self.font = pygame.font.SysFont("monospace", 14)
-            self.font_small = pygame.font.SysFont("monospace", 12)
-            self.font_large = pygame.font.SysFont("monospace", 18, bold=True)
-
+    def on_resize(self, w: int, h: int) -> pygame.Surface:
+        """Handle pygame.VIDEORESIZE — reflow layout and rebuild cell-sized assets."""
+        self.layout = layoutmod.compute_layout(w, h)
+        screen = pygame.display.set_mode(
+            (self.layout.win_w, self.layout.win_h),
+            pygame.RESIZABLE,
+        )
+        # Cell size may have changed; rebuild any sprites baked at cell size.
         self._load_sprites()
         return screen
 
@@ -191,46 +209,7 @@ class BattleRenderer:
     # Sprite loading
     # ------------------------------------------------------------------
 
-    def _make_tiled_bg(self, path: str, size: tuple[int, int]) -> pygame.Surface:
-        """Load an image and tile it to fill `size`. Falls back to dark fill."""
-        surf = pygame.Surface(size)
-        surf.fill(COLORS["bg"])
-        if not os.path.exists(path):
-            return surf
-        try:
-            tile = pygame.image.load(path).convert()
-        except Exception:
-            return surf
-        # Darken tile slightly so overlaid UI stays readable
-        dark = pygame.Surface(tile.get_size())
-        dark.fill((0, 0, 0))
-        dark.set_alpha(90)
-        tw, th = tile.get_size()
-        for ty in range(0, size[1], th):
-            for tx in range(0, size[0], tw):
-                surf.blit(tile, (tx, ty))
-                surf.blit(dark, (tx, ty))
-        return surf
-
-    def _make_water_tile(self, base: tuple[int, int, int], ripple: tuple[int, int, int]) -> pygame.Surface:
-        """Generate a faint AoE-style water tile: solid base with subtle ripples."""
-        surf = pygame.Surface((self.cell, self.cell))
-        surf.fill(base)
-        # Two diagonal ripple lines, faint
-        for i in range(0, self.cell, 6):
-            pygame.draw.line(surf, ripple, (0, i), (i, 0), 1)
-        # A scatter of brighter specks for glint
-        import random as _r
-        rng = _r.Random(hash(base) & 0xFFFF)  # deterministic per-shade
-        glint = (min(255, base[0] + 40), min(255, base[1] + 40), min(255, base[2] + 40))
-        for _ in range(5):
-            sx = rng.randint(2, self.cell - 3)
-            sy = rng.randint(2, self.cell - 3)
-            surf.set_at((sx, sy), glint)
-        return surf
-
     def _load_sprite(self, key: str, path: str, size: tuple[int, int] | None = None) -> None:
-        """Load a sprite, scale to size, and cache it."""
         if not os.path.exists(path):
             return
         try:
@@ -241,13 +220,39 @@ class BattleRenderer:
         except Exception:
             pass
 
-    def _load_sprites(self) -> None:
-        """Load all game sprites into the cache."""
-        cell = (self.cell, self.cell)
+    def _make_tiled_bg(self, path: str, size: tuple[int, int]) -> pygame.Surface:
+        surf = pygame.Surface(size)
+        surf.fill(th.BG_DEEP)
+        if not os.path.exists(path):
+            return surf
+        try:
+            tile = pygame.image.load(path).convert()
+        except Exception:
+            return surf
+        dark = pygame.Surface(tile.get_size())
+        dark.fill((0, 0, 0))
+        dark.set_alpha(140)  # heavier dim so panels read on top
+        tw, th_ = tile.get_size()
+        for ty in range(0, size[1], th_):
+            for tx in range(0, size[0], tw):
+                surf.blit(tile, (tx, ty))
+                surf.blit(dark, (tx, ty))
+        return surf
 
-        # Tiles — water is procedurally generated (AoE-style faint checkerboard)
-        self._sprites["water_dark"] = self._make_water_tile((24, 58, 96), (30, 72, 118))
-        self._sprites["water_light"] = self._make_water_tile((34, 72, 112), (44, 88, 132))
+    def _load_sprites(self) -> None:
+        cell = (self.layout.cell_size, self.layout.cell_size)
+        cs = self.layout.cell_size
+
+        # Water tiles — re-baked at current cell size.
+        self._sprites["water_dark"] = th.make_water_tile(
+            cs, th.WATER_DARK,
+            (th.WATER_DARK[0] + 8, th.WATER_DARK[1] + 12, th.WATER_DARK[2] + 18),
+        )
+        self._sprites["water_light"] = th.make_water_tile(
+            cs, th.WATER_LIGHT,
+            (th.WATER_LIGHT[0] + 8, th.WATER_LIGHT[1] + 12, th.WATER_LIGHT[2] + 18),
+        )
+
         self._load_sprite("hit_marker", "assets/tiles/hit_marker.png", cell)
         self._load_sprite("miss_marker", "assets/tiles/miss_marker.png", cell)
         self._load_sprite("cursor", "assets/tiles/cursor_highlight.png", cell)
@@ -258,20 +263,18 @@ class BattleRenderer:
         self._load_sprite("sunk_overlay", "assets/ships/sunk_overlay.png", cell)
         self._load_sprite("shield_overlay", "assets/ships/shield_overlay.png", cell)
 
-        # Ship segments — load horizontal variants, derive vertical by 90° CW rotation.
-        # Guarantees seam alignment between stacked segments; the hand-drawn _v
-        # variants were drawn independently and didn't tile cleanly.
+        # Ship segments — load horizontal, derive vertical by 90° CW rotation.
         for ship in ("carrier", "battleship", "cruiser", "submarine", "destroyer"):
             for part in ("bow", "mid", "stern"):
                 key_h = f"{ship}_{part}_h"
                 self._load_sprite(key_h, f"assets/ships/{key_h}.png", cell)
                 if key_h in self._sprites:
                     self._sprites[f"{ship}_{part}_v"] = pygame.transform.rotate(
-                        self._sprites[key_h], -90
+                        self._sprites[key_h], -90,
                     )
 
-        # Item icons (for inventory slots)
-        for item_name in (
+        # Item icons (small for inventory, large for cards)
+        items_small = (
             "weapon_napalm", "weapon_sniper", "weapon_standard",
             "weapon_scatter", "weapon_depth", "weapon_broadside",
             "weapon_salvo", "weapon_carpet", "weapon_sonar", "weapon_hellfire",
@@ -280,92 +283,59 @@ class BattleRenderer:
             "powerup_move", "powerup_blessing", "powerup_repair", "powerup_outpost",
             "currency_gold", "currency_dice",
             "chest_hidden", "chest_revealed", "medkit", "medkit_large", "ammo_crate",
-        ):
-            self._load_sprite(item_name, f"assets/items/{item_name}.png", (24, 24))
-        # Also keep larger variants for cards / shop
-        for item_name in (
-            "weapon_napalm", "weapon_sniper", "weapon_standard",
-            "weapon_scatter", "weapon_depth", "weapon_broadside",
-            "weapon_salvo", "weapon_carpet", "weapon_sonar", "weapon_hellfire",
-            "weapon_trebuchet", "weapon_catapult", "weapon_siege_roller", "weapon_warwolf",
-            "powerup_shield_weak", "powerup_shield_medium", "powerup_shield_strong",
-            "powerup_move", "powerup_blessing", "powerup_repair", "powerup_outpost",
-        ):
+        )
+        for item_name in items_small:
+            self._load_sprite(item_name, f"assets/items/{item_name}.png", (28, 28))
+        for item_name in items_small[:21]:  # weapons + powerups, not currency/chests
             self._load_sprite(f"{item_name}_lg", f"assets/items/{item_name}.png", (64, 64))
 
-        # Slot frames and portraits
+        # Slot frames + portraits
         for rarity in ("common", "uncommon", "rare", "epic", "legendary"):
-            self._load_sprite(f"slot_{rarity}", f"assets/items/slot_frame_{rarity}.png", (28, 28))
-            self._load_sprite(f"slot_{rarity}_sm", f"assets/items/slot_frame_{rarity}.png", (24, 24))
-        self._load_sprite("slot_empty", "assets/items/slot_empty.png", (28, 28))
-        self._load_sprite("slot_empty_sm", "assets/items/slot_empty.png", (24, 24))
+            self._load_sprite(f"slot_{rarity}", f"assets/items/slot_frame_{rarity}.png", (40, 40))
+            self._load_sprite(f"slot_{rarity}_sm", f"assets/items/slot_frame_{rarity}.png", (28, 28))
+        self._load_sprite("slot_empty", "assets/items/slot_empty.png", (40, 40))
+        self._load_sprite("slot_empty_sm", "assets/items/slot_empty.png", (28, 28))
         for npc in ("pirate", "scientist", "alien", "default",
                     "commander", "warlord", "techpriest", "elite",
                     "teutonic", "paladin", "raider", "frantic"):
             self._load_sprite(f"portrait_{npc}", f"assets/portraits/npc_{npc}.png", (72, 72))
 
-        # UI backgrounds — tiled (menu) + placeholder patterns skipped
-        win = (self.win_w, self.win_h)
-        self._sprites["menu_bg"] = self._make_tiled_bg("assets/ui/menu_bg.png", win)
-        # shop_bg / reward_bg in the pack are placeholder dashed frames that
-        # leave visible corner artifacts when stretched — fall back to the
-        # tiled menu bg so every screen has the same nautical netting look.
+        # UI background — heavily darkened tiled pattern.
+        self._sprites["menu_bg"] = self._make_tiled_bg(
+            "assets/ui/menu_bg.png", (self.layout.win_w, self.layout.win_h),
+        )
         self._sprites["shop_bg"] = self._sprites["menu_bg"]
         self._sprites["reward_bg"] = self._sprites["menu_bg"]
-
-        # HUD bar, turn indicators, inventory panel, tooltip
-        self._load_sprite("hud_bg", "assets/ui/hud_bg.png", (self.win_w, self.hud_height))
-        self._load_sprite("turn_yours", "assets/ui/turn_yours.png", (180, 32))
-        self._load_sprite("turn_enemy", "assets/ui/turn_enemy.png", (180, 32))
-        self._load_sprite("inventory_bg", "assets/ui/inventory_bg.png", (200, 140))
-        self._load_sprite("tooltip_bg", "assets/ui/tooltip_bg.png")
-
-        # Card frame for shop (a plain white-bordered frame).
-        # reward_card.png is a fully-illustrated card (not a frame) — we skip it
-        # and let the reward layout fall back to a clean dark fill.
-        self._load_sprite("shop_card", "assets/ui/shop_card.png", (140, 130))
-
-        # Buttons (loaded at a reasonable size; rescaled per-use if needed)
-        self._load_sprite("button_normal", "assets/ui/button_normal.png", (160, 36))
-        self._load_sprite("button_hover", "assets/ui/button_hover.png", (160, 36))
-        self._load_sprite("button_pressed", "assets/ui/button_pressed.png", (160, 36))
 
         # Splash / banners
         self._load_sprite("splash_logo", "assets/ui/splash_logo.png")
         self._load_sprite("victory_banner", "assets/ui/victory_banner.png")
         self._load_sprite("defeat_banner", "assets/ui/defeat_banner.png")
 
-        # VFX — loaded at cell size for on-grid use (explosion/splash/etc.),
-        # fade_overlay full window
+        # VFX
         self._load_sprite("explosion", "assets/vfx/explosion.png", cell)
         self._load_sprite("splash", "assets/vfx/splash.png", cell)
         self._load_sprite("napalm_fire", "assets/vfx/napalm_fire.png", cell)
         self._load_sprite("ship_sinking", "assets/vfx/ship_sinking.png", cell)
         self._load_sprite("chest_open", "assets/vfx/chest_open.png", cell)
-        self._load_sprite("fade_overlay", "assets/vfx/fade_overlay.png", win)
+        self._load_sprite("fade_overlay", "assets/vfx/fade_overlay.png",
+                          (self.layout.win_w, self.layout.win_h))
 
-    def add_message(self, text: str, color: tuple[int, int, int] = (220, 220, 230)) -> None:
-        """Add a message to the log."""
+    # ------------------------------------------------------------------
+    # Public API: messages, effects, NPC info
+    # ------------------------------------------------------------------
+
+    def add_message(self, text: str, color: tuple[int, int, int] = th.TEXT) -> None:
         self.messages.append((text, color))
         if len(self.messages) > self.max_messages:
             self.messages.pop(0)
 
-    # ------------------------------------------------------------------
-    # Transient effects (VFX)
-    # ------------------------------------------------------------------
-
     def spawn_effect(self, sprite_key: str, col: int, row: int, which: str, lifetime_ms: int = 450) -> None:
-        """Queue a transient sprite overlay at a grid cell."""
         if sprite_key not in self._sprites:
             return
         self._effects.append(Effect(sprite_key, col, row, which, lifetime_ms))
 
     def new_enemy_portrait(self, portrait_key: str | None = None) -> None:
-        """Set (or randomise) the portrait for the current enemy.
-
-        When `portrait_key` is given and loaded, use it. Otherwise pick a
-        random portrait from the pre-loaded NPC portrait pool.
-        """
         import random as _r
         if portrait_key and portrait_key in self._sprites:
             self._enemy_portrait = portrait_key
@@ -374,132 +344,707 @@ class BattleRenderer:
         self._enemy_portrait = _r.choice(candidates) if candidates else None
 
     def set_enemy_label(self, name: str, difficulty: str = "") -> None:
-        """Store the NPC's display name/difficulty for the side panel."""
         self._enemy_name = name
         self._enemy_difficulty = difficulty
 
-    def _icon_for(self, item) -> pygame.Surface | None:
-        """Return the sprite for an item, or None to fall back to a letter badge."""
-        if item is None:
-            return None
-        key = ITEM_ICON.get(item.item_id)
-        return self._sprites.get(key) if key else None
-
-    def _icon_lg_for(self, item) -> pygame.Surface | None:
-        if item is None:
-            return None
-        key = ITEM_ICON.get(item.item_id)
-        return self._sprites.get(f"{key}_lg") if key else None
-
-    def _wrap_text(self, text: str, font: pygame.font.Font, max_width: int) -> list[str]:
-        """Word-wrap `text` so each rendered line fits within max_width pixels."""
-        words = text.split()
-        lines: list[str] = []
-        current = ""
-        for w in words:
-            trial = (current + " " + w).strip()
-            if font.size(trial)[0] <= max_width:
-                current = trial
-            else:
-                if current:
-                    lines.append(current)
-                current = w
-        if current:
-            lines.append(current)
-        return lines
-
-    def _draw_item_card(
-        self,
-        screen: pygame.Surface,
-        rect: pygame.Rect,
-        item,
-        rarity_color: tuple,
-        hovered: bool,
-        card_sprite_key: str,
-        footer_text: str,
-        footer_color: tuple,
-    ) -> None:
-        """Shared card layout: icon-on-top, name/rarity/desc stacked below."""
-        # Background
-        if card_sprite_key in self._sprites:
-            bg = pygame.transform.smoothscale(self._sprites[card_sprite_key], (rect.w, rect.h))
-            screen.blit(bg, rect.topleft)
-        else:
-            fill = (45, 50, 65) if hovered else (25, 30, 45)
-            screen.fill(fill, rect)
-
-        # Rarity bar + border
-        screen.fill(rarity_color, pygame.Rect(rect.x, rect.y, rect.w, 4))
-        border_color = COLORS["cursor"] if hovered else COLORS["grid_line"]
-        pygame.draw.rect(screen, border_color, rect, 2)
-
-        # Icon centered at top
-        icon_lg = self._icon_lg_for(item)
-        icon_sz = 72
-        icon_y = rect.y + 12
-        if icon_lg is not None:
-            scaled = pygame.transform.smoothscale(icon_lg, (icon_sz, icon_sz))
-            screen.blit(scaled, (rect.x + rect.w // 2 - icon_sz // 2, icon_y))
-
-        # Text block below icon — shrink name font if it still overflows the card
-        y = icon_y + icon_sz + 8
-        max_name_w = rect.w - 16
-        name_font = self.font
-        name_surf = name_font.render(item.name, True, rarity_color)
-        if name_surf.get_width() > max_name_w:
-            name_font = self.font_small
-            name_surf = name_font.render(item.name, True, rarity_color)
-        # Final fallback: draw into a smaller rect by scaling
-        if name_surf.get_width() > max_name_w:
-            ratio = max_name_w / name_surf.get_width()
-            name_surf = pygame.transform.smoothscale(
-                name_surf,
-                (max_name_w, max(1, int(name_surf.get_height() * ratio))),
-            )
-        screen.blit(name_surf, (rect.x + rect.w // 2 - name_surf.get_width() // 2, y))
-        y += name_surf.get_height() + 2
-
-        rar_surf = self.font_small.render(item.rarity.value.upper(), True, rarity_color)
-        screen.blit(rar_surf, (rect.x + rect.w // 2 - rar_surf.get_width() // 2, y))
-        y += rar_surf.get_height() + 4
-
-        # Description — wrap within card minus padding
-        for line in self._wrap_text(item.description, self.font_small, rect.w - 16):
-            line_surf = self.font_small.render(line, True, COLORS["text_dim"])
-            screen.blit(line_surf, (rect.x + rect.w // 2 - line_surf.get_width() // 2, y))
-            y += line_surf.get_height() + 1
-
-        # Footer text (e.g., price or key hint) at bottom
-        if footer_text:
-            foot_surf = self.font.render(footer_text, True, footer_color)
-            screen.blit(
-                foot_surf,
-                (rect.x + rect.w // 2 - foot_surf.get_width() // 2, rect.bottom - foot_surf.get_height() - 6),
-            )
-
     # ------------------------------------------------------------------
-    # Coordinate conversion
+    # Coordinate conversion + hit-testing
     # ------------------------------------------------------------------
 
     def screen_to_grid(self, sx: int, sy: int, which: str = "top") -> tuple[int, int] | None:
-        """Convert screen pixel to grid (col, row). Returns None if outside."""
-        origin = self.top_origin if which == "top" else self.bottom_origin
-        gx = (sx - origin[0]) // self.cell
-        gy = (sy - origin[1]) // self.cell
-        if 0 <= gx < self.grid_n and 0 <= gy < self.grid_n:
+        origin = self.layout.enemy_origin if which == "top" else self.layout.own_origin
+        cs = self.layout.cell_size
+        gx = (sx - origin[0]) // cs
+        gy = (sy - origin[1]) // cs
+        if 0 <= gx < GRID_SIZE and 0 <= gy < GRID_SIZE:
             return gx, gy
         return None
 
     def which_grid(self, sx: int, sy: int) -> str | None:
-        """Determine which grid a screen position falls on."""
         if self.screen_to_grid(sx, sy, "top") is not None:
             return "top"
         if self.screen_to_grid(sx, sy, "bottom") is not None:
             return "bottom"
         return None
 
+    def inventory_item_at(self, mx: int, my: int, inventory) -> object | None:
+        # Check both regular inventory + powerup strip — both surface tooltips.
+        for i, rect in enumerate(self._inv_slot_rects):
+            if rect.collidepoint(mx, my):
+                if i < len(self._inv_items):
+                    return self._inv_items[i]
+        for i, rect in enumerate(self._powerup_slot_rects):
+            if rect.collidepoint(mx, my):
+                if i < len(self._powerup_items):
+                    return self._powerup_items[i]
+        return None
+
+    def button_at(self, mx: int, my: int) -> str | None:
+        """Return button id ('end_turn'|'powerup'|'retreat'|'options') if clicked, else None."""
+        for name, rect in self._button_rects.items():
+            if rect.collidepoint(mx, my):
+                return name
+        return None
+
+    def powerup_slot_at(self, mx: int, my: int) -> int | None:
+        """Index into the visible powerup strip, or None."""
+        for i, rect in enumerate(self._powerup_slot_rects):
+            if rect.collidepoint(mx, my):
+                return i
+        return None
+
+    def inventory_slot_at(self, mx: int, my: int) -> int | None:
+        for i, rect in enumerate(self._inv_slot_rects):
+            if rect.collidepoint(mx, my):
+                return i
+        return None
+
     # ------------------------------------------------------------------
-    # Placement phase
+    # Battle render entry
+    # ------------------------------------------------------------------
+
+    def render_battle(
+        self,
+        screen: pygame.Surface,
+        player_grid: BattleGrid,
+        cursor_pos: tuple[int, int] | None,
+        is_player_turn: bool,
+        own_ships_remaining: int,
+        enemy_ships_remaining: int,
+        inventory: "Inventory | None" = None,
+        currency: "Currency | None" = None,
+        selected_item: "Item | None" = None,
+        mouse_pos: tuple[int, int] = (0, 0),
+        awaiting_target: bool = False,
+        turn_number: int = 1,
+        coord_buffer: str = "",
+    ) -> None:
+        self._draw_background(screen)
+
+        # ---- Grid panels ----
+        self._draw_grid_panel(
+            screen, self.layout.enemy_panel, self.layout.enemy_origin,
+            "ENEMY WATERS", th.ACCENT_PINK, player_grid, tracking=True,
+        )
+        self._draw_grid_panel(
+            screen, self.layout.own_panel, self.layout.own_origin,
+            "YOUR FLEET", th.ACCENT_CYAN, player_grid, tracking=False,
+        )
+
+        # ---- Transient effects ----
+        self._draw_and_tick_effects(screen)
+
+        # ---- Cursor on enemy grid ----
+        if cursor_pos is not None and is_player_turn:
+            self._draw_cursor(screen, cursor_pos, on="top")
+
+        # ---- Right column ----
+        self._draw_turn_panel(screen, turn_number)
+        self._draw_npc_panel(screen, own_ships_remaining, enemy_ships_remaining,
+                             currency, selected_item)
+        self._draw_powerups_panel(screen, inventory, selected_item)
+        self._draw_inventory_panel(screen, inventory, selected_item)
+        self._draw_weapon_panel(screen, selected_item)
+        self._draw_log_panel(screen)
+
+        # ---- Bottom action bar ----
+        self._draw_bottom_bar(
+            screen, player_grid, coord_buffer, awaiting_target, selected_item,
+        )
+
+        # ---- Tooltip on hover ----
+        if inventory is not None:
+            hovered = self.inventory_item_at(mouse_pos[0], mouse_pos[1], inventory)
+            if hovered is not None:
+                self.draw_tooltip(screen, hovered, mouse_pos[0], mouse_pos[1])
+
+        pygame.display.flip()
+
+    # ------------------------------------------------------------------
+    # Grid panel
+    # ------------------------------------------------------------------
+
+    def _draw_grid_panel(
+        self,
+        screen: pygame.Surface,
+        panel: pygame.Rect,
+        origin: tuple[int, int],
+        title: str,
+        accent: tuple[int, int, int],
+        grid: BattleGrid,
+        tracking: bool,
+    ) -> None:
+        th.draw_panel(screen, panel, title=title, accent=accent)
+
+        ox, oy = origin
+        cs = self.layout.cell_size
+
+        # Column letters above + row numbers left, both inside the panel.
+        for i in range(GRID_SIZE):
+            label = th.Fonts.mono_small.render(COLUMN_LABELS[i], True, th.ACCENT_CYAN_DIM)
+            screen.blit(label, (ox + i * cs + cs // 2 - label.get_width() // 2, oy - 14))
+            num = th.Fonts.mono_small.render(str(i + 1), True, th.ACCENT_CYAN_DIM)
+            screen.blit(num, (ox - 14, oy + i * cs + cs // 2 - num.get_height() // 2))
+
+        # Cell tiles
+        for row in range(GRID_SIZE):
+            for col in range(GRID_SIZE):
+                rect = pygame.Rect(ox + col * cs, oy + row * cs, cs, cs)
+                water_key = "water_dark" if (row + col) % 2 == 0 else "water_light"
+                screen.blit(self._sprites[water_key], rect.topleft)
+
+                if tracking:
+                    tile = grid.tracking[row][col]
+                    if tile == TileState.HIT:
+                        self._draw_hit_marker(screen, rect)
+                    elif tile == TileState.MISS:
+                        self._draw_miss_marker(screen, rect)
+                    elif tile == TileState.UNKNOWN:
+                        if "fog" in self._sprites:
+                            screen.blit(self._sprites["fog"], rect.topleft)
+                else:
+                    tile = grid.own[row][col]
+                    if tile == TileState.SHIP:
+                        self._draw_ship_segment(screen, grid, col, row, rect)
+                    elif tile == TileState.HIT:
+                        self._draw_ship_segment(screen, grid, col, row, rect)
+                        if "damage_overlay" in self._sprites:
+                            screen.blit(self._sprites["damage_overlay"], rect.topleft)
+                        self._draw_hit_marker(screen, rect)
+                    elif tile == TileState.MISS:
+                        self._draw_miss_marker(screen, rect)
+                    elif tile == TileState.CHEST:
+                        if "chest_hidden" in self._sprites:
+                            screen.blit(self._sprites["chest_hidden"], rect.topleft)
+
+                pygame.draw.rect(screen, th.GRID_LINE_DIM, rect, 1)
+
+    def _draw_ship_segment(
+        self,
+        screen: pygame.Surface,
+        grid: BattleGrid,
+        col: int,
+        row: int,
+        rect: pygame.Rect,
+    ) -> None:
+        ship = grid.get_ship_at(col, row)
+        if not ship:
+            return
+        orient = "h" if ship.horizontal else "v"
+        idx = ship.segments.index((col, row)) if (col, row) in ship.segments else -1
+        if idx == 0:
+            part = "bow"
+        elif idx == len(ship.segments) - 1:
+            part = "stern"
+        else:
+            part = "mid"
+        key = f"{ship.ship_id}_{part}_{orient}"
+        if key in self._sprites:
+            screen.blit(self._sprites[key], rect.topleft)
+        else:
+            screen.fill(ship.color, rect)
+
+    def _draw_hit_marker(self, screen: pygame.Surface, rect: pygame.Rect) -> None:
+        cx, cy = rect.center
+        r = max(6, rect.w // 3)
+        pygame.draw.circle(screen, th.ACCENT_PINK, (cx, cy), r)
+        pygame.draw.circle(screen, (255, 255, 255), (cx, cy), r - 3)
+        pygame.draw.circle(screen, th.ACCENT_PINK, (cx, cy), r - 6)
+        # Crosshair lines for the ⊕ feel
+        pygame.draw.line(screen, th.ACCENT_PINK, (cx - r - 2, cy), (cx + r + 2, cy), 1)
+        pygame.draw.line(screen, th.ACCENT_PINK, (cx, cy - r - 2), (cx, cy + r + 2), 1)
+
+    def _draw_miss_marker(self, screen: pygame.Surface, rect: pygame.Rect) -> None:
+        cx, cy = rect.center
+        r = max(5, rect.w // 4)
+        pygame.draw.circle(screen, th.ACCENT_CYAN, (cx, cy), r, 2)
+
+    def _draw_cursor(self, screen: pygame.Surface, cursor_pos: tuple[int, int], on: str) -> None:
+        gx, gy = cursor_pos
+        ox, oy = self.layout.enemy_origin if on == "top" else self.layout.own_origin
+        cs = self.layout.cell_size
+        rect = pygame.Rect(ox + gx * cs, oy + gy * cs, cs, cs)
+        # Inner pink fill, low alpha
+        glow = pygame.Surface((cs, cs), pygame.SRCALPHA)
+        glow.fill((*th.ACCENT_PINK, 50))
+        screen.blit(glow, rect.topleft)
+        pygame.draw.rect(screen, th.ACCENT_PINK, rect, 2)
+        th.draw_corner_brackets(screen, rect, th.ACCENT_PINK, length=8, thickness=2)
+
+    # ------------------------------------------------------------------
+    # Right-column panels
+    # ------------------------------------------------------------------
+
+    def _draw_turn_panel(self, screen: pygame.Surface, turn_number: int) -> None:
+        rect = self.layout.turn_panel
+        inner = th.draw_panel(screen, rect, title=f"TURN {turn_number}", accent=th.ACCENT_PINK)
+        # Big number centered
+        num_surf = th.Fonts.huge.render(str(turn_number), True, th.ACCENT_PINK)
+        screen.blit(
+            num_surf,
+            (inner.x + inner.w // 2 - num_surf.get_width() // 2,
+             inner.y + inner.h // 2 - num_surf.get_height() // 2),
+        )
+
+    def _draw_npc_panel(
+        self,
+        screen: pygame.Surface,
+        own_remaining: int,
+        enemy_remaining: int,
+        currency: "Currency | None",
+        selected_item: "Item | None",
+    ) -> None:
+        rect = self.layout.npc_panel
+        inner = th.draw_panel(screen, rect, title="NPC PROFILE", accent=th.ACCENT_PINK)
+
+        pad = 10
+        x = inner.x + pad
+        y = inner.y + pad
+        portrait_size = min(72, inner.h - pad * 2)
+        portrait_x = inner.right - pad - portrait_size
+
+        # Counters block (left side)
+        screen.blit(th.Fonts.header.render("ENEMY SHIPS", True, th.ACCENT_PINK), (x, y))
+        screen.blit(th.Fonts.big.render(str(enemy_remaining), True, th.ACCENT_PINK), (x, y + 14))
+        screen.blit(th.Fonts.header.render("YOUR SHIPS", True, th.ACCENT_CYAN), (x, y + 50))
+        screen.blit(th.Fonts.big.render(str(own_remaining), True, th.ACCENT_CYAN), (x, y + 64))
+
+        # Currency line (Weapon System panel handles "selected" display).
+        cy = y + 100
+        if currency is not None:
+            gold_text = th.Fonts.body_bold.render(str(currency.gold), True, th.ACCENT_GOLD)
+            if "currency_gold" in self._sprites:
+                gicon = pygame.transform.smoothscale(self._sprites["currency_gold"], (16, 16))
+                screen.blit(gicon, (x, cy))
+                screen.blit(gold_text, (x + 22, cy - 1))
+            else:
+                # Fallback: $ glyph + amount
+                tag = th.Fonts.body_bold.render("◉", True, th.ACCENT_GOLD)
+                screen.blit(tag, (x, cy - 1))
+                screen.blit(gold_text, (x + tag.get_width() + 6, cy - 1))
+            if currency.liars_dice:
+                dice_text = th.Fonts.body.render(f"×{currency.liars_dice}", True, th.TEXT_DIM)
+                screen.blit(dice_text, (x + 60, cy - 1))
+
+        # Portrait (right side)
+        if self._enemy_portrait and self._enemy_portrait in self._sprites:
+            portrait = pygame.transform.smoothscale(
+                self._sprites[self._enemy_portrait], (portrait_size, portrait_size),
+            )
+            screen.blit(portrait, (portrait_x, y))
+        # Name + difficulty pill under portrait — shrink font and truncate to fit
+        # the right column so the label never overflows the panel.
+        if self._enemy_name:
+            max_label_w = inner.right - portrait_x - 4
+            label_font = th.Fonts.body_bold
+            name_surf = label_font.render(self._enemy_name.upper(), True, th.TEXT)
+            if name_surf.get_width() > max_label_w:
+                label_font = th.Fonts.mono_small
+                name_surf = label_font.render(self._enemy_name.upper(), True, th.TEXT)
+                # Final fallback: truncate with ellipsis
+                if name_surf.get_width() > max_label_w:
+                    text = self._enemy_name.upper()
+                    while text and label_font.size(text + "…")[0] > max_label_w:
+                        text = text[:-1]
+                    name_surf = label_font.render((text + "…") if text else "", True, th.TEXT)
+            name_x = portrait_x + portrait_size // 2 - name_surf.get_width() // 2
+            name_x = max(portrait_x, min(name_x, inner.right - name_surf.get_width() - 2))
+            screen.blit(name_surf, (name_x, y + portrait_size + 2))
+            if self._enemy_difficulty:
+                diff_color = th.DIFFICULTY_COLORS.get(self._enemy_difficulty, th.TEXT_DIM)
+                pill_cx = portrait_x + portrait_size // 2
+                pill = th.draw_pill(
+                    screen,
+                    (pill_cx, y + portrait_size + 22),
+                    self._enemy_difficulty,
+                    fg=diff_color,
+                )
+                # Shift pill back inside the panel if it overflows.
+                overflow = pill.right - (inner.right - 2)
+                if overflow > 0:
+                    pill_cx -= overflow
+                    th.draw_pill(
+                        screen,
+                        (pill_cx, y + portrait_size + 22),
+                        self._enemy_difficulty,
+                        fg=diff_color,
+                    )
+
+    def _draw_powerups_panel(
+        self,
+        screen: pygame.Surface,
+        inventory: "Inventory | None",
+        selected_item: "Item | None",
+    ) -> None:
+        rect = self.layout.powerups_panel
+        inner = th.draw_panel(screen, rect, title="POWER-UPS", accent=th.ACCENT_PINK, icon="⚡")
+
+        self._powerup_slot_rects = []
+        self._powerup_items = []
+        if inventory is None:
+            return
+
+        powerups = [s for s in inventory.slots if s is not None and not s.is_weapon]
+        slot_count = 4
+        gap = 8
+        slot_size = min(48, (inner.w - 20 - gap * (slot_count - 1)) // slot_count)
+        total_w = slot_count * slot_size + (slot_count - 1) * gap
+        sx = inner.x + (inner.w - total_w) // 2
+        sy = inner.y + (inner.h - slot_size - 14) // 2
+
+        for i in range(slot_count):
+            slot_rect = pygame.Rect(sx + i * (slot_size + gap), sy, slot_size, slot_size)
+            self._powerup_slot_rects.append(slot_rect)
+            item = powerups[i] if i < len(powerups) else None
+            self._powerup_items.append(item)
+            self._draw_item_slot(screen, slot_rect, item, selected_item)
+            if item is not None:
+                # Small label under slot
+                short = item.name.split()[0][:6].upper()
+                lbl = th.Fonts.mono_small.render(short, True, th.TEXT_DIM)
+                screen.blit(lbl, (slot_rect.centerx - lbl.get_width() // 2, slot_rect.bottom + 1))
+
+    def _draw_inventory_panel(
+        self,
+        screen: pygame.Surface,
+        inventory: "Inventory | None",
+        selected_item: "Item | None",
+    ) -> None:
+        rect = self.layout.inventory_panel
+        inner = th.draw_panel(
+            screen, rect, title="INVENTORY", accent=th.ACCENT_PINK, icon="◆",
+        )
+        # Subtitle
+        sub = th.Fonts.mono_small.render("DRAG & SELECT", True, th.TEXT_DIM)
+        screen.blit(sub, (inner.right - sub.get_width() - 8, inner.y + 2))
+
+        self._inv_slot_rects = []
+        self._inv_items: list[object | None] = []
+        if inventory is None:
+            return
+
+        cols = 4
+        rows = 2
+        gap = 6
+        pad = 10
+        avail_w = inner.w - pad * 2 - gap * (cols - 1)
+        avail_h = inner.h - 18 - gap * (rows - 1) - pad
+        slot_size = min(avail_w // cols, avail_h // rows)
+        total_w = cols * slot_size + gap * (cols - 1)
+        total_h = rows * slot_size + gap * (rows - 1)
+        sx = inner.x + (inner.w - total_w) // 2
+        sy = inner.y + 16 + (inner.h - 16 - total_h) // 2
+
+        for i, slot in enumerate(inventory.slots[: cols * rows]):
+            r = i // cols
+            c = i % cols
+            rx = sx + c * (slot_size + gap)
+            ry = sy + r * (slot_size + gap)
+            slot_rect = pygame.Rect(rx, ry, slot_size, slot_size)
+            self._inv_slot_rects.append(slot_rect)
+            self._inv_items.append(slot)
+            self._draw_item_slot(screen, slot_rect, slot, selected_item, hotkey=str(i + 1))
+
+    def _draw_item_slot(
+        self,
+        screen: pygame.Surface,
+        rect: pygame.Rect,
+        item,
+        selected_item,
+        hotkey: str | None = None,
+    ) -> None:
+        from engine.items import RARITY_COLORS
+
+        if item is not None:
+            frame_key = f"slot_{item.rarity.value}"
+            if frame_key in self._sprites:
+                framed = pygame.transform.smoothscale(
+                    self._sprites[frame_key], (rect.w, rect.h),
+                )
+                screen.blit(framed, rect.topleft)
+            else:
+                rc = RARITY_COLORS.get(item.rarity.value, th.PANEL_BG)
+                pygame.draw.rect(screen, (rc[0] // 3, rc[1] // 3, rc[2] // 3), rect)
+                pygame.draw.rect(screen, rc, rect, 2)
+            icon_key = ITEM_ICON.get(item.item_id)
+            icon = self._sprites.get(icon_key) if icon_key else None
+            if icon is not None:
+                pad = max(4, rect.w // 8)
+                icon_scaled = pygame.transform.smoothscale(
+                    icon, (rect.w - pad * 2, rect.h - pad * 2),
+                )
+                screen.blit(icon_scaled, (rect.x + pad, rect.y + pad))
+            else:
+                letter = th.Fonts.body_bold.render(item.name[0], True, th.TEXT)
+                screen.blit(letter, (rect.centerx - letter.get_width() // 2,
+                                     rect.centery - letter.get_height() // 2))
+            # Uses badge bottom-right
+            if item.uses > 0:
+                badge_text = str(item.uses)
+                badge = th.Fonts.mono_small.render(badge_text, True, th.TEXT)
+                bw = badge.get_width() + 4
+                bh = badge.get_height()
+                br = pygame.Rect(rect.right - bw - 2, rect.bottom - bh - 2, bw, bh)
+                pygame.draw.rect(screen, (0, 0, 0), br)
+                pygame.draw.rect(screen, th.ACCENT_PINK, br, 1)
+                screen.blit(badge, (br.x + 2, br.y))
+        else:
+            pygame.draw.rect(screen, th.PANEL_BG_DARK, rect)
+            pygame.draw.rect(screen, th.PANEL_BORDER_DIM, rect, 1)
+
+        # Hotkey badge top-left
+        if hotkey:
+            hk = th.Fonts.mono_small.render(hotkey, True, th.TEXT_DIM)
+            screen.blit(hk, (rect.x + 3, rect.y + 1))
+
+        # Selected highlight
+        if item is not None and selected_item is not None and item is selected_item:
+            pygame.draw.rect(screen, th.ACCENT_PINK, rect, 2)
+            th.draw_corner_brackets(screen, rect, th.ACCENT_PINK, length=6, thickness=2)
+
+    def _draw_weapon_panel(self, screen: pygame.Surface, selected_item) -> None:
+        rect = self.layout.weapon_panel
+        inner = th.draw_panel(screen, rect, title="WEAPON SYSTEM", accent=th.ACCENT_PINK, icon="◎")
+
+        pad = 10
+        # Icon left
+        icon_size = min(40, inner.h - pad * 2)
+        icon_rect = pygame.Rect(inner.x + pad, inner.y + (inner.h - icon_size) // 2,
+                                icon_size, icon_size)
+        if selected_item is not None:
+            icon_key = ITEM_ICON.get(selected_item.item_id)
+            icon = self._sprites.get(f"{icon_key}_lg") or self._sprites.get(icon_key) if icon_key else None
+            if icon is not None:
+                scaled = pygame.transform.smoothscale(icon, (icon_size, icon_size))
+                screen.blit(scaled, icon_rect.topleft)
+            else:
+                pygame.draw.rect(screen, th.PANEL_BG_DARK, icon_rect)
+                pygame.draw.rect(screen, th.ACCENT_PINK, icon_rect, 1)
+        else:
+            pygame.draw.rect(screen, th.PANEL_BG_DARK, icon_rect)
+            pygame.draw.rect(screen, th.ACCENT_CYAN, icon_rect, 1)
+            t = th.Fonts.body_bold.render("●", True, th.ACCENT_CYAN)
+            screen.blit(t, (icon_rect.centerx - t.get_width() // 2,
+                            icon_rect.centery - t.get_height() // 2))
+
+        text_x = icon_rect.right + 12
+        name = (selected_item.name if selected_item else "Standard Shot").upper()
+        screen.blit(th.Fonts.body_bold.render(name, True, th.ACCENT_PINK), (text_x, inner.y + pad))
+        desc = (selected_item.description if selected_item
+                else "Reliable. Balanced. Always effective.")
+        # One-line wrap
+        max_w = inner.right - text_x - pad
+        font = th.Fonts.mono_small
+        words = desc.split()
+        lines: list[str] = []
+        cur = ""
+        for w in words:
+            trial = (cur + " " + w).strip()
+            if font.size(trial)[0] <= max_w:
+                cur = trial
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        for i, line in enumerate(lines[:2]):
+            screen.blit(font.render(line, True, th.TEXT_DIM),
+                        (text_x, inner.y + pad + 16 + i * 14))
+
+    def _draw_log_panel(self, screen: pygame.Surface) -> None:
+        rect = self.layout.log_panel
+        inner = th.draw_panel(screen, rect, title="BATTLE LOG", accent=th.ACCENT_PINK, icon="≡")
+        pad = 8
+        line_h = 14
+        max_lines = max(1, (inner.h - pad * 2) // line_h)
+        msgs = self.messages[-max_lines:]
+        for i, (text, color) in enumerate(msgs):
+            # Truncate to width
+            font = th.Fonts.mono_small
+            t = text
+            while font.size(t)[0] > inner.w - pad * 2 and len(t) > 4:
+                t = t[:-1]
+            if t != text:
+                t = t[:-1] + "…"
+            surf = font.render(t, True, color)
+            screen.blit(surf, (inner.x + pad, inner.y + pad + i * line_h))
+
+    # ------------------------------------------------------------------
+    # Bottom action bar
+    # ------------------------------------------------------------------
+
+    def _count_health(self, grid: BattleGrid) -> tuple[int, int]:
+        intact = 0
+        total = 0
+        for ship in grid.ships:
+            for sx, sy in ship.segments:
+                total += 1
+                if grid.own[sy][sx] == TileState.SHIP:
+                    intact += 1
+        return intact, total
+
+    def _count_shields(self, grid: BattleGrid) -> int:
+        return sum(getattr(ship, "shield", 0) for ship in grid.ships)
+
+    def _draw_bottom_bar(
+        self,
+        screen: pygame.Surface,
+        own_grid: BattleGrid,
+        coord_buffer: str,
+        awaiting_target: bool,
+        selected_item,
+    ) -> None:
+        # Each segment is its own panel. Buttons are flat-color rectangles.
+        # COMMAND
+        cmd = th.draw_panel(screen, self.layout.command_panel, title="COMMAND",
+                            accent=th.ACCENT_PINK)
+        instr = th.Fonts.mono_small.render(
+            "TARGET [A-J] [1-10]", True, th.TEXT_DIM,
+        )
+        screen.blit(instr, (cmd.x + 8, cmd.y + 6))
+        # Typed buffer (with caret)
+        buf_txt = (coord_buffer or "").upper()
+        if not buf_txt:
+            buf_txt = "_"
+        buf_surf = th.Fonts.big.render(buf_txt, True, th.ACCENT_PINK)
+        screen.blit(buf_surf, (cmd.x + 8, cmd.y + 22))
+
+        # HEALTH
+        hp = th.draw_panel(screen, self.layout.health_panel, title="HEALTH",
+                           accent=th.HEALTH_RED, icon="♥")
+        intact, total = self._count_health(own_grid)
+        self._draw_heart_row(screen, hp, intact, total)
+
+        # SHIELDS
+        sh = th.draw_panel(screen, self.layout.shields_panel, title="SHIELDS",
+                           accent=th.SHIELD_BLUE, icon="◈")
+        shields = self._count_shields(own_grid)
+        self._draw_shield_row(screen, sh, shields)
+
+        # STATUS
+        st = th.draw_panel(screen, self.layout.status_panel, title="STATUS",
+                           accent=th.ACCENT_GREEN)
+        screen.blit(th.Fonts.mono_small.render("SYSTEMS ONLINE", True, th.ACCENT_GREEN),
+                    (st.x + 8, st.y + 8))
+        weapons_ready = selected_item is None or selected_item.is_weapon
+        ready_color = th.ACCENT_GREEN if weapons_ready else th.TEXT_MUTED
+        screen.blit(th.Fonts.mono_small.render("ALL WEAPONS READY", True, ready_color),
+                    (st.x + 8, st.y + 22))
+        if awaiting_target:
+            screen.blit(th.Fonts.mono_small.render("> AWAITING TARGET", True, th.ACCENT_PINK),
+                        (st.x + 8, st.y + 36))
+
+        # BUTTONS
+        self._button_rects = {}
+        self._draw_button(screen, self.layout.button_end_turn, "END TURN", "↵", th.ACCENT_PINK)
+        self._button_rects["end_turn"] = self.layout.button_end_turn
+        self._draw_button(screen, self.layout.button_powerup, "POWER-UP", "⚡", th.ACCENT_GOLD)
+        self._button_rects["powerup"] = self.layout.button_powerup
+        self._draw_button(screen, self.layout.button_retreat, "RETREAT", "≪", th.ACCENT_CYAN)
+        self._button_rects["retreat"] = self.layout.button_retreat
+        self._draw_button(screen, self.layout.button_options, "OPTIONS", "⚙", th.TEXT_DIM)
+        self._button_rects["options"] = self.layout.button_options
+
+    def _draw_heart_row(self, screen, rect, intact: int, total: int) -> None:
+        if total <= 0:
+            return
+        size = 14
+        gap = 4
+        max_per_row = max(1, (rect.w - 16) // (size + gap))
+        for i in range(total):
+            r = i // max_per_row
+            c = i % max_per_row
+            cx = rect.x + 8 + c * (size + gap)
+            cy = rect.y + 4 + r * (size + gap)
+            color = th.HEALTH_RED if i < intact else th.PANEL_BORDER
+            self._draw_heart(screen, (cx, cy), size, color, filled=(i < intact))
+
+    def _draw_heart(self, screen, pos, size, color, filled: bool) -> None:
+        x, y = pos
+        # Simple chunky heart from two circles + triangle
+        pygame.draw.circle(screen, color, (x + size // 4, y + size // 4), size // 4)
+        pygame.draw.circle(screen, color, (x + 3 * size // 4, y + size // 4), size // 4)
+        pts = [(x, y + size // 3), (x + size, y + size // 3),
+               (x + size // 2, y + size)]
+        pygame.draw.polygon(screen, color, pts)
+        if not filled:
+            inner_color = th.PANEL_BG_DARK
+            pygame.draw.circle(screen, inner_color, (x + size // 4, y + size // 4), size // 4 - 2)
+            pygame.draw.circle(screen, inner_color, (x + 3 * size // 4, y + size // 4), size // 4 - 2)
+
+    def _draw_shield_row(self, screen, rect, shields: int) -> None:
+        size = 16
+        gap = 6
+        for i in range(shields):
+            cx = rect.x + 8 + i * (size + gap)
+            cy = rect.y + 4
+            pts = [(cx + size // 2, cy), (cx + size, cy + size // 3),
+                   (cx + size, cy + 2 * size // 3),
+                   (cx + size // 2, cy + size),
+                   (cx, cy + 2 * size // 3), (cx, cy + size // 3)]
+            pygame.draw.polygon(screen, th.SHIELD_BLUE, pts)
+            pygame.draw.polygon(screen, (255, 255, 255), pts, 1)
+        if shields == 0:
+            screen.blit(
+                th.Fonts.mono_small.render("NONE", True, th.TEXT_MUTED),
+                (rect.x + 8, rect.y + 8),
+            )
+
+    def _draw_button(self, screen, rect, label: str, icon: str, accent) -> None:
+        # Flat fill with accent border + small icon glyph + label.
+        pygame.draw.rect(screen, th.PANEL_BG, rect)
+        pygame.draw.rect(screen, accent, rect, 2)
+        # Center icon + label as one block
+        icon_surf = th.Fonts.body_bold.render(icon, True, accent)
+        # Pick a label font that fits — shrink to mono_small if needed.
+        font = th.Fonts.body_bold
+        text_surf = font.render(label, True, th.TEXT)
+        gap = 6
+        total_w = icon_surf.get_width() + gap + text_surf.get_width()
+        if total_w > rect.w - 12:
+            font = th.Fonts.mono_small
+            text_surf = font.render(label, True, th.TEXT)
+            total_w = icon_surf.get_width() + gap + text_surf.get_width()
+        start_x = rect.x + (rect.w - total_w) // 2
+        screen.blit(icon_surf, (start_x, rect.centery - icon_surf.get_height() // 2))
+        screen.blit(text_surf, (start_x + icon_surf.get_width() + gap,
+                                rect.centery - text_surf.get_height() // 2))
+
+    # ------------------------------------------------------------------
+    # Background + effects
+    # ------------------------------------------------------------------
+
+    def _draw_background(self, screen: pygame.Surface, key: str | None = None) -> None:
+        if key and key in self._sprites:
+            screen.blit(self._sprites[key], (0, 0))
+        else:
+            screen.fill(th.BG_DEEPER)
+
+    def _draw_and_tick_effects(self, screen: pygame.Surface) -> None:
+        dt = 16
+        alive: list[Effect] = []
+        cs = self.layout.cell_size
+        for eff in self._effects:
+            sprite = self._sprites.get(eff.sprite_key)
+            if sprite is None:
+                continue
+            origin = self.layout.enemy_origin if eff.which == "top" else self.layout.own_origin
+            rect = pygame.Rect(origin[0] + eff.col * cs, origin[1] + eff.row * cs, cs, cs)
+            ratio = max(0.0, min(1.0, eff.remaining_ms / 450.0))
+            if ratio < 0.4:
+                faded = sprite.copy()
+                faded.set_alpha(int(255 * (ratio / 0.4)))
+                screen.blit(faded, rect.topleft)
+            else:
+                screen.blit(sprite, rect.topleft)
+            eff.remaining_ms -= dt
+            if eff.remaining_ms > 0:
+                alive.append(eff)
+        self._effects = alive
+
+    # ------------------------------------------------------------------
+    # Placement screen
     # ------------------------------------------------------------------
 
     def render_placement(
@@ -512,116 +1057,83 @@ class BattleRenderer:
         horizontal: bool,
         ships_placed: list[str],
     ) -> None:
-        """Render the placement phase — own grid with ship roster on side."""
-        self._draw_background(screen, "menu_bg")
+        self._draw_background(screen)
 
-        # Draw the grid in the bottom position (where own fleet lives in battle)
-        self._draw_own_grid(screen, self.bottom_origin, grid)
-        self._draw_labels(screen, self.bottom_origin, "YOUR FLEET")
+        # Use the own grid panel position; ignore the enemy panel for placement.
+        # Draw a single, larger grid in the left column.
+        self._draw_grid_panel(
+            screen, self.layout.own_panel, self.layout.own_origin,
+            "PLACE YOUR SHIPS", th.ACCENT_PINK, grid, tracking=False,
+        )
 
         # Ship preview at cursor
         if current_ship_idx is not None and cursor_pos is not None:
-            template = templates[current_ship_idx]
-            self._draw_ship_preview(screen, self.bottom_origin, cursor_pos, template, horizontal, grid)
+            self._draw_ship_preview(
+                screen, self.layout.own_origin, cursor_pos,
+                templates[current_ship_idx], horizontal, grid,
+            )
 
-        # Ship roster on side panel
-        self._draw_ship_roster(screen, templates, current_ship_idx, ships_placed)
-
-        # Title (splash logo if present, else text)
-        if "splash_logo" in self._sprites:
-            logo = self._sprites["splash_logo"]
-            # Scale logo to fit the side panel width if huge
-            lw = min(logo.get_width(), 200)
-            lh = int(logo.get_height() * (lw / logo.get_width()))
-            logo_scaled = pygame.transform.smoothscale(logo, (lw, lh))
-            screen.blit(logo_scaled, (self.side_panel_x, self.padding - 4))
-        title = self.font_large.render("PLACE YOUR SHIPS", True, COLORS["label"])
-        screen.blit(title, (self.padding, self.padding))
-
-        # Instructions
-        self._draw_placement_instructions(screen)
-
-        # HUD
-        self._draw_hud(screen)
-
-        pygame.display.flip()
-
-    # ------------------------------------------------------------------
-    # Battle phase
-    # ------------------------------------------------------------------
-
-    def render_battle(
-        self,
-        screen: pygame.Surface,
-        player_grid: BattleGrid,
-        cursor_pos: tuple[int, int] | None,
-        is_player_turn: bool,
-        own_ships_remaining: int,
-        enemy_ships_remaining: int,
-        inventory: Inventory | None = None,
-        currency: Currency | None = None,
-        selected_item: Item | None = None,
-        mouse_pos: tuple[int, int] = (0, 0),
-        awaiting_target: bool = False,
-    ) -> None:
-        """Render the battle phase.
-
-        player_grid is the PLAYER's BattleGrid — we read:
-          - player_grid.tracking for the top panel (our shots on enemy)
-          - player_grid.own for the bottom panel (our ships + enemy shots on us)
-        """
-        self._draw_background(screen)
-
-        # Top grid: tracking (our hits/misses on enemy)
-        self._draw_tracking_grid(screen, self.top_origin, player_grid)
-        self._draw_labels(screen, self.top_origin, "ENEMY WATERS")
-
-        # Bottom grid: own fleet (our ships + incoming hits)
-        self._draw_own_grid(screen, self.bottom_origin, player_grid)
-        self._draw_labels(screen, self.bottom_origin, "YOUR FLEET")
-
-        # Transient VFX on both grids
-        self._draw_and_tick_effects(screen)
-
-        # Cursor on top (tracking) grid
-        if cursor_pos is not None and is_player_turn:
-            gx, gy = cursor_pos
-            ox, oy = self.top_origin
-            rect = pygame.Rect(ox + gx * self.cell, oy + gy * self.cell, self.cell, self.cell)
-            if "cursor" in self._sprites:
-                screen.blit(self._sprites["cursor"], rect.topleft)
-            else:
-                cursor_surf = pygame.Surface((self.cell, self.cell), pygame.SRCALPHA)
-                cursor_surf.fill((255, 255, 100, 80))
-                screen.blit(cursor_surf, rect.topleft)
-                pygame.draw.rect(screen, COLORS["cursor"], rect, 2)
-
-        # Side panel info
-        self._draw_battle_side_panel(
-            screen, is_player_turn, own_ships_remaining, enemy_ships_remaining,
-            inventory, currency, selected_item, awaiting_target,
+        # Roster panel — reuse the inventory panel area for the ship list.
+        roster_rect = pygame.Rect(
+            self.layout.turn_panel.x, self.layout.turn_panel.y,
+            self.layout.turn_panel.w,
+            self.layout.log_panel.bottom - self.layout.turn_panel.y,
         )
+        inner = th.draw_panel(screen, roster_rect, title="SHIP ROSTER", accent=th.ACCENT_PINK)
+        pad = 10
+        x = inner.x + pad
+        y = inner.y + pad
+        for i, tmpl in enumerate(templates):
+            placed = tmpl.ship_id in ships_placed
+            selected = (i == current_ship_idx)
+            color = th.ACCENT_PINK if selected else (th.TEXT_DIM if placed else th.TEXT)
+            prefix = "[x]" if placed else f"[{i + 1}]"
+            label = f"{prefix} {tmpl.name.upper()} ({tmpl.length})"
+            screen.blit(th.Fonts.body_bold.render(label, True, color), (x, y))
+            for s in range(tmpl.length):
+                r = pygame.Rect(x + s * 16, y + 16, 14, 8)
+                seg_color = th.PANEL_BORDER if placed else tuple(tmpl.color)
+                pygame.draw.rect(screen, seg_color, r)
+                pygame.draw.rect(screen, th.PANEL_BORDER, r, 1)
+            y += 38
 
-        # HUD
-        self._draw_hud(screen)
-
-        # Inventory tooltip on hover
-        if inventory is not None:
-            hovered_item = self.inventory_item_at(mouse_pos[0], mouse_pos[1], inventory)
-            if hovered_item is not None:
-                self.draw_tooltip(screen, hovered_item, mouse_pos[0], mouse_pos[1])
+        # Instructions in bottom bar
+        self._draw_placement_bar(screen, current_ship_idx, horizontal, templates, ships_placed)
 
         pygame.display.flip()
 
-    def inventory_item_at(self, mx: int, my: int, inventory) -> object | None:
-        """Check if mouse is over an inventory slot, return the item or None."""
-        if not hasattr(self, '_inv_slot_rects'):
-            return None
-        for i, rect in enumerate(self._inv_slot_rects):
-            if rect.collidepoint(mx, my):
-                if i < len(inventory.slots):
-                    return inventory.slots[i]
-        return None
+    def _draw_placement_bar(self, screen, current_ship_idx, horizontal, templates, placed) -> None:
+        bar = self.layout.bottom_bar
+        inner = th.draw_panel(screen, bar, title="PLACEMENT CONTROLS", accent=th.ACCENT_PINK)
+        pad = 12
+        lines = [
+            "1-5: SELECT SHIP",
+            "R / RIGHT-CLICK: ROTATE",
+            "LEFT-CLICK GRID: PLACE",
+            f"ORIENTATION: {'HORIZONTAL' if horizontal else 'VERTICAL'}",
+        ]
+        for i, ln in enumerate(lines):
+            screen.blit(th.Fonts.mono.render(ln, True, th.TEXT_DIM),
+                        (inner.x + pad + (i % 2) * 240, inner.y + 8 + (i // 2) * 18))
+        progress = f"{len(placed)} / {len(templates)} PLACED"
+        psurf = th.Fonts.body_bold.render(progress, True, th.ACCENT_PINK)
+        screen.blit(psurf, (inner.right - psurf.get_width() - pad, inner.centery - psurf.get_height() // 2))
+
+    def _draw_ship_preview(self, screen, origin, cursor_pos, template, horizontal, grid) -> None:
+        ox, oy = origin
+        cs = self.layout.cell_size
+        gx, gy = cursor_pos
+        valid = grid.can_place_ship(template, gx, gy, horizontal)
+        for i in range(template.length):
+            cx, cy = (gx + i, gy) if horizontal else (gx, gy + i)
+            if 0 <= cx < GRID_SIZE and 0 <= cy < GRID_SIZE:
+                rect = pygame.Rect(ox + cx * cs, oy + cy * cs, cs, cs)
+                ghost = pygame.Surface((cs, cs), pygame.SRCALPHA)
+                color = (74, 222, 128, 90) if valid else (239, 68, 68, 90)
+                ghost.fill(color)
+                screen.blit(ghost, rect.topleft)
+                border = th.ACCENT_GREEN if valid else th.HEALTH_RED
+                pygame.draw.rect(screen, border, rect, 2)
 
     # ------------------------------------------------------------------
     # Game over
@@ -636,129 +1148,105 @@ class BattleRenderer:
     ) -> None:
         self._draw_background(screen, "menu_bg")
         banner_key = "victory_banner" if won else "defeat_banner"
-        banner_h = 0
         if banner_key in self._sprites:
             banner = self._sprites[banner_key]
-            # Scale to at most 70% of window width
-            max_w = int(self.win_w * 0.7)
+            max_w = int(self.layout.win_w * 0.6)
             if banner.get_width() > max_w:
                 ratio = max_w / banner.get_width()
                 banner = pygame.transform.smoothscale(
                     banner,
                     (max_w, int(banner.get_height() * ratio)),
                 )
-            bx = self.win_w // 2 - banner.get_width() // 2
-            by = self.win_h // 2 - banner.get_height() // 2 - 120
+            bx = self.layout.win_w // 2 - banner.get_width() // 2
+            by = self.layout.win_h // 2 - banner.get_height() // 2 - 120
             screen.blit(banner, (bx, by))
-            banner_h = banner.get_height()
         else:
             text = "VICTORY!" if won else "DEFEAT!"
-            color = (50, 200, 100) if won else (200, 50, 50)
-            surf = self.font_large.render(text, True, color)
-            screen.blit(surf, (self.win_w // 2 - surf.get_width() // 2, self.win_h // 2 - 120))
+            color = th.ACCENT_GREEN if won else th.HEALTH_RED
+            surf = th.Fonts.huge.render(text, True, color)
+            screen.blit(surf, (self.layout.win_w // 2 - surf.get_width() // 2,
+                               self.layout.win_h // 2 - 140))
 
-        # --- Stats panel ---
         if stats is not None:
             shots = int(stats.get("shots", 0))
             hits = int(stats.get("hits", 0))
             sunk = int(stats.get("sunk", 0))
             acc = (hits / shots * 100.0) if shots else 0.0
             lines = [
-                ("Shots fired", str(shots)),
-                ("Hits", str(hits)),
-                ("Accuracy", f"{acc:.1f}%"),
-                ("Ships sunk", str(sunk)),
+                ("SHOTS FIRED", str(shots)),
+                ("HITS", str(hits)),
+                ("ACCURACY", f"{acc:.1f}%"),
+                ("SHIPS SUNK", str(sunk)),
             ]
             if won and gold_earned:
-                lines.append(("Gold earned", f"+{gold_earned}"))
+                lines.append(("GOLD EARNED", f"+{gold_earned}"))
 
-            panel_w = 340
-            row_h = 28
-            panel_h = len(lines) * row_h + 32
-            panel_x = self.win_w // 2 - panel_w // 2
-            panel_y = self.win_h // 2 - panel_h // 2 + 10
-
-            bg = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
-            bg.fill((15, 25, 40, 200))
-            screen.blit(bg, (panel_x, panel_y))
-            pygame.draw.rect(
-                screen,
-                (50, 200, 100) if won else (200, 90, 90),
-                pygame.Rect(panel_x, panel_y, panel_w, panel_h),
-                2,
+            panel_w = 360
+            row_h = 30
+            panel_h = len(lines) * row_h + 50
+            panel_x = self.layout.win_w // 2 - panel_w // 2
+            panel_y = self.layout.win_h // 2 - panel_h // 2 + 20
+            inner = th.draw_panel(
+                screen, pygame.Rect(panel_x, panel_y, panel_w, panel_h),
+                title="BATTLE STATS",
+                accent=th.ACCENT_GREEN if won else th.HEALTH_RED,
             )
-            header = self.font.render("BATTLE STATS", True, COLORS["cursor"])
-            screen.blit(header, (panel_x + panel_w // 2 - header.get_width() // 2, panel_y + 8))
             for i, (label, value) in enumerate(lines):
-                ly = panel_y + 32 + i * row_h
-                lbl = self.font_small.render(label, True, COLORS["label"])
-                val = self.font.render(value, True, COLORS["text"])
-                screen.blit(lbl, (panel_x + 20, ly + 4))
-                screen.blit(val, (panel_x + panel_w - 20 - val.get_width(), ly))
+                ly = inner.y + 12 + i * row_h
+                lbl = th.Fonts.mono_small.render(label, True, th.TEXT_DIM)
+                val = th.Fonts.body_bold.render(value, True, th.TEXT)
+                screen.blit(lbl, (inner.x + 16, ly + 4))
+                screen.blit(val, (inner.right - val.get_width() - 16, ly))
 
-        sub = self.font.render(
-            "Press SPACE to continue" if won else "Press SPACE to try again or ESC to quit",
-            True, COLORS["text_dim"],
+        sub = th.Fonts.body.render(
+            "PRESS SPACE TO CONTINUE" if won else "PRESS SPACE TO TRY AGAIN — ESC TO QUIT",
+            True, th.TEXT_DIM,
         )
-        screen.blit(sub, (self.win_w // 2 - sub.get_width() // 2, self.win_h - 70))
+        screen.blit(sub, (self.layout.win_w // 2 - sub.get_width() // 2,
+                          self.layout.win_h - 60))
         pygame.display.flip()
 
     # ------------------------------------------------------------------
     # Rewards screen
     # ------------------------------------------------------------------
 
-    def render_rewards(
-        self,
-        screen: pygame.Surface,
-        choices: list,
-        hover_index: int | None,
-        gold_earned: int,
-    ) -> None:
-        """Render end-of-battle reward selection — pick 1 of 3."""
-        from engine.items import RARITY_COLORS, get_shop_price
+    def render_rewards(self, screen, choices, hover_index, gold_earned) -> None:
+        from engine.items import RARITY_COLORS
 
-        self._draw_background(screen, "reward_bg")
+        self._draw_background(screen, "menu_bg")
 
-        # Title
-        title = self.font_large.render("BATTLE REWARDS", True, (255, 215, 0))
-        screen.blit(title, (self.win_w // 2 - title.get_width() // 2, 30))
+        title_surf = th.Fonts.huge.render("BATTLE REWARDS", True, th.ACCENT_GOLD)
+        screen.blit(title_surf,
+                    (self.layout.win_w // 2 - title_surf.get_width() // 2, 30))
+        gold_text = th.Fonts.body.render(
+            f"+{gold_earned} GOLD EARNED", True, th.ACCENT_GOLD,
+        )
+        screen.blit(gold_text,
+                    (self.layout.win_w // 2 - gold_text.get_width() // 2, 80))
+        sub = th.Fonts.body.render("CHOOSE ONE FREE REWARD (1-3)", True, th.TEXT_DIM)
+        screen.blit(sub, (self.layout.win_w // 2 - sub.get_width() // 2, 108))
 
-        gold_text = self.font.render(f"+{gold_earned} gold earned from battle!", True, (255, 215, 0))
-        screen.blit(gold_text, (self.win_w // 2 - gold_text.get_width() // 2, 60))
-
-        sub = self.font.render("Choose one free reward (1-3):", True, COLORS["text"])
-        screen.blit(sub, (self.win_w // 2 - sub.get_width() // 2, 90))
-
-        # Draw choices — icon-on-top card layout
-        card_w = 200
-        card_h = 240
-        gap = 20
+        card_w = 220
+        card_h = 280
+        gap = 24
         total_w = len(choices) * card_w + (len(choices) - 1) * gap
-        start_x = max(self.padding, self.win_w // 2 - total_w // 2)
-        cards_y = 130
-
+        start_x = max(20, self.layout.win_w // 2 - total_w // 2)
+        cards_y = 150
         self._reward_card_rects = []
         for i, item in enumerate(choices):
             x = start_x + i * (card_w + gap)
             rect = pygame.Rect(x, cards_y, card_w, card_h)
             self._reward_card_rects.append(rect)
-
-            rarity_color = RARITY_COLORS.get(item.rarity.value, (100, 100, 100))
-            footer_color = COLORS["cursor"] if hover_index == i else COLORS["text_dim"]
-            self._draw_item_card(
+            rarity_color = RARITY_COLORS.get(item.rarity.value, th.TEXT_DIM)
+            self._draw_card(
                 screen, rect, item, rarity_color,
                 hovered=(hover_index == i),
-                card_sprite_key="reward_card",
-                footer_text=f"Press {i + 1}",
-                footer_color=footer_color,
+                footer_text=f"PRESS {i + 1}",
             )
-
-        self._draw_hud(screen)
         pygame.display.flip()
 
-    def reward_card_at(self, sx: int, sy: int, num_cards: int) -> int | None:
-        """Check if screen pos hits a reward card. Returns index or None."""
-        if not hasattr(self, '_reward_card_rects'):
+    def reward_card_at(self, sx, sy, num_cards):
+        if not hasattr(self, "_reward_card_rects"):
             return None
         for i, rect in enumerate(self._reward_card_rects):
             if i < num_cards and rect.collidepoint(sx, sy):
@@ -769,73 +1257,58 @@ class BattleRenderer:
     # Shop screen
     # ------------------------------------------------------------------
 
-    def render_shop(
-        self,
-        screen: pygame.Surface,
-        shop_items: list,
-        currency,
-        inventory,
-        hover_index: int | None,
-        mouse_pos: tuple[int, int] = (0, 0),
-    ) -> None:
-        """Render the between-round shop."""
+    def render_shop(self, screen, shop_items, currency, inventory, hover_index, mouse_pos=(0, 0)) -> None:
         from engine.items import RARITY_COLORS, get_shop_price
 
-        self._draw_background(screen, "shop_bg")
+        self._draw_background(screen, "menu_bg")
 
-        title = self.font_large.render("SHOP", True, (255, 215, 0))
-        screen.blit(title, (self.win_w // 2 - title.get_width() // 2, 20))
+        title_surf = th.Fonts.huge.render("SHOP", True, th.ACCENT_GOLD)
+        screen.blit(title_surf, (self.layout.win_w // 2 - title_surf.get_width() // 2, 24))
 
-        # Gold display
-        gold_surf = self.font.render(f"Gold: {currency.gold}   Dice: {currency.liars_dice}", True, (255, 215, 0))
-        screen.blit(gold_surf, (self.win_w // 2 - gold_surf.get_width() // 2, 50))
+        header = th.Fonts.body_bold.render(
+            f"GOLD {currency.gold}     DICE {currency.liars_dice}",
+            True, th.ACCENT_GOLD,
+        )
+        screen.blit(header, (self.layout.win_w // 2 - header.get_width() // 2, 70))
 
-        inv_text = f"Inventory: {8 - inventory.empty_count}/8 slots used"
-        screen.blit(self.font_small.render(inv_text, True, COLORS["text_dim"]),
-                     (self.win_w // 2 - 80, 72))
+        inv_text = th.Fonts.mono_small.render(
+            f"INVENTORY {8 - inventory.empty_count}/8", True, th.TEXT_DIM,
+        )
+        screen.blit(inv_text, (self.layout.win_w // 2 - inv_text.get_width() // 2, 92))
 
-        # Items — icon-on-top card layout (up to 4 cards across)
         n = max(1, len(shop_items))
         gap = 16
-        avail = self.win_w - 2 * self.padding - (n - 1) * gap
-        card_w = min(180, max(150, avail // max(n, 1)))
-        card_h = 240
+        avail = self.layout.win_w - 40 - (n - 1) * gap
+        card_w = min(200, max(160, avail // max(n, 1)))
+        card_h = 280
         total_w = n * card_w + (n - 1) * gap
-        start_x = max(self.padding, self.win_w // 2 - total_w // 2)
-        cards_y = 100
+        start_x = max(20, self.layout.win_w // 2 - total_w // 2)
+        cards_y = 120
 
         self._shop_card_rects = []
         for i, item in enumerate(shop_items):
             x = start_x + i * (card_w + gap)
             rect = pygame.Rect(x, cards_y, card_w, card_h)
             self._shop_card_rects.append(rect)
-
-            rarity_color = RARITY_COLORS.get(item.rarity.value, (100, 100, 100))
+            rarity_color = RARITY_COLORS.get(item.rarity.value, th.TEXT_DIM)
             price = get_shop_price(item)
             can_afford = currency.gold >= price and inventory.has_empty_slot()
-            price_color = (255, 215, 0) if can_afford else (200, 50, 50)
-
-            self._draw_item_card(
+            footer_color = th.ACCENT_GOLD if can_afford else th.HEALTH_RED
+            self._draw_card(
                 screen, rect, item, rarity_color,
                 hovered=(hover_index == i),
-                card_sprite_key="shop_card",
-                footer_text=f"{price}g   [{i + 1}]",
-                footer_color=price_color,
+                footer_text=f"{price}G  [{i + 1}]",
+                footer_color=footer_color,
             )
 
-        # Instructions
-        inst_y = cards_y + card_h + 16
-        inst = "1-4 Buy   D Reroll   Right-click slot Sell   SPACE Continue"
-        inst_surf = self.font_small.render(inst, True, COLORS["text_dim"])
-        screen.blit(inst_surf, (self.win_w // 2 - inst_surf.get_width() // 2, inst_y))
+        inst = "1-4 BUY    D REROLL    RIGHT-CLICK SLOT SELL    SPACE CONTINUE"
+        inst_surf = th.Fonts.mono_small.render(inst, True, th.TEXT_DIM)
+        screen.blit(inst_surf, (self.layout.win_w // 2 - inst_surf.get_width() // 2,
+                                cards_y + card_h + 16))
 
-        # Inventory display
-        self._draw_shop_inventory(screen, inventory, inst_y + 30)
+        self._draw_shop_inventory(screen, inventory, cards_y + card_h + 50)
 
-        self._draw_hud(screen)
-
-        # Tooltip on shop inventory hover
-        if hasattr(self, '_shop_inv_rects'):
+        if hasattr(self, "_shop_inv_rects"):
             for i, rect in enumerate(self._shop_inv_rects):
                 if rect.collidepoint(mouse_pos) and i < len(inventory.slots) and inventory.slots[i] is not None:
                     self.draw_tooltip(screen, inventory.slots[i], mouse_pos[0], mouse_pos[1])
@@ -843,41 +1316,71 @@ class BattleRenderer:
 
         pygame.display.flip()
 
-    def _draw_shop_inventory(self, screen: pygame.Surface, inventory, y: int) -> None:
+    def _draw_card(self, screen, rect, item, rarity_color, hovered, footer_text="", footer_color=None) -> None:
+        if footer_color is None:
+            footer_color = th.TEXT_DIM
+        # Background panel + accent header
+        title_color = th.ACCENT_PINK if hovered else rarity_color
+        inner = th.draw_panel(screen, rect, title=item.name.upper(), accent=title_color)
+
+        # Icon centered top
+        icon_key = ITEM_ICON.get(item.item_id)
+        icon = self._sprites.get(f"{icon_key}_lg") if icon_key else None
+        icon_size = 80
+        icon_y = inner.y + 12
+        if icon is not None:
+            scaled = pygame.transform.smoothscale(icon, (icon_size, icon_size))
+            screen.blit(scaled, (inner.centerx - icon_size // 2, icon_y))
+        else:
+            r = pygame.Rect(inner.centerx - icon_size // 2, icon_y, icon_size, icon_size)
+            pygame.draw.rect(screen, th.PANEL_BG_DARK, r)
+            pygame.draw.rect(screen, rarity_color, r, 2)
+
+        # Rarity text
+        rar = th.Fonts.mono_small.render(item.rarity.value.upper(), True, rarity_color)
+        screen.blit(rar, (inner.centerx - rar.get_width() // 2, icon_y + icon_size + 6))
+
+        # Description (wrapped)
+        font = th.Fonts.mono_small
+        words = item.description.split()
+        lines: list[str] = []
+        cur = ""
+        for w in words:
+            trial = (cur + " " + w).strip()
+            if font.size(trial)[0] <= inner.w - 16:
+                cur = trial
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        desc_y = icon_y + icon_size + 24
+        for i, ln in enumerate(lines[:5]):
+            t = font.render(ln, True, th.TEXT_DIM)
+            screen.blit(t, (inner.centerx - t.get_width() // 2, desc_y + i * 14))
+
+        # Footer
+        if footer_text:
+            f = th.Fonts.body_bold.render(footer_text, True, footer_color)
+            screen.blit(f, (inner.centerx - f.get_width() // 2, inner.bottom - f.get_height() - 8))
+
+    def _draw_shop_inventory(self, screen, inventory, y) -> None:
         from engine.items import RARITY_COLORS
-        ox = self.win_w // 2 - 110
-        screen.blit(self.font_small.render("Your inventory:", True, COLORS["label"]), (ox, y))
-        y += 16
-        slot_size = 28
-        gap = 3
+        ox = self.layout.win_w // 2 - 160
+        screen.blit(th.Fonts.mono_small.render("YOUR INVENTORY", True, th.TEXT_DIM), (ox, y))
+        y += 18
+        slot_size = 32
+        gap = 4
         self._shop_inv_rects = []
         for i, slot in enumerate(inventory.slots):
             rx = ox + i * (slot_size + gap)
             rect = pygame.Rect(rx, y, slot_size, slot_size)
             self._shop_inv_rects.append(rect)
-            if slot is not None:
-                frame_key = f"slot_{slot.rarity.value}"
-                if frame_key in self._sprites:
-                    screen.blit(self._sprites[frame_key], rect.topleft)
-                else:
-                    rc = RARITY_COLORS.get(slot.rarity.value, (100, 100, 100))
-                    screen.fill(rc, rect)
-                icon = self._icon_for(slot)
-                if icon is not None:
-                    screen.blit(icon, (rx + 2, y + 2))
-                else:
-                    letter = self.font_small.render(slot.name[0], True, (0, 0, 0))
-                    screen.blit(letter, (rx + slot_size // 2 - letter.get_width() // 2,
-                                         y + slot_size // 2 - letter.get_height() // 2))
-            else:
-                if "slot_empty" in self._sprites:
-                    screen.blit(self._sprites["slot_empty"], rect.topleft)
-                else:
-                    screen.fill((30, 35, 50), rect)
-            pygame.draw.rect(screen, COLORS["grid_line"], rect, 1)
+            self._draw_item_slot(screen, rect, slot, None)
 
-    def shop_card_at(self, sx: int, sy: int, num_cards: int) -> int | None:
-        if not hasattr(self, '_shop_card_rects'):
+    def shop_card_at(self, sx, sy, num_cards):
+        if not hasattr(self, "_shop_card_rects"):
             return None
         for i, rect in enumerate(self._shop_card_rects):
             if i < num_cards and rect.collidepoint(sx, sy):
@@ -885,496 +1388,46 @@ class BattleRenderer:
         return None
 
     # ------------------------------------------------------------------
-    # Backgrounds / VFX tick
-    # ------------------------------------------------------------------
-
-    def _draw_background(self, screen: pygame.Surface, key: str | None = None) -> None:
-        """Draw a full-window background sprite if available, else fallback color."""
-        if key and key in self._sprites:
-            screen.blit(self._sprites[key], (0, 0))
-        else:
-            screen.fill(COLORS["bg"])
-
-    def _draw_and_tick_effects(self, screen: pygame.Surface) -> None:
-        """Draw active transient effects on top of both grids and decay their lifetimes."""
-        # Approximate a fixed 16ms frame for decay (clock.tick(60) in main loop).
-        dt = 16
-        alive: list[Effect] = []
-        for eff in self._effects:
-            sprite = self._sprites.get(eff.sprite_key)
-            if sprite is None:
-                continue
-            origin = self.top_origin if eff.which == "top" else self.bottom_origin
-            rect = pygame.Rect(
-                origin[0] + eff.col * self.cell,
-                origin[1] + eff.row * self.cell,
-                self.cell, self.cell,
-            )
-            # Fade out in the last 40% of life
-            ratio = max(0.0, min(1.0, eff.remaining_ms / 450.0))
-            if ratio < 0.4:
-                faded = sprite.copy()
-                faded.set_alpha(int(255 * (ratio / 0.4)))
-                screen.blit(faded, rect.topleft)
-            else:
-                screen.blit(sprite, rect.topleft)
-            eff.remaining_ms -= dt
-            if eff.remaining_ms > 0:
-                alive.append(eff)
-        self._effects = alive
-
-    # ------------------------------------------------------------------
-    # Grid drawing internals
-    # ------------------------------------------------------------------
-
-    def _blit_or_fill(self, screen: pygame.Surface, key: str, rect: pygame.Rect, fallback_color: tuple) -> None:
-        """Blit a cached sprite if available, otherwise fill with color."""
-        sprite = self._sprites.get(key)
-        if sprite:
-            screen.blit(sprite, rect.topleft)
-        else:
-            screen.fill(fallback_color, rect)
-
-    def _get_ship_sprite_key(self, grid: BattleGrid, col: int, row: int) -> str | None:
-        """Determine the correct ship segment sprite key for a cell."""
-        ship = grid.get_ship_at(col, row)
-        if not ship:
-            return None
-        orient = "h" if ship.horizontal else "v"
-        idx = ship.segments.index((col, row)) if (col, row) in ship.segments else -1
-        if idx == 0:
-            part = "bow"
-        elif idx == len(ship.segments) - 1:
-            part = "stern"
-        else:
-            part = "mid"
-        return f"{ship.ship_id}_{part}_{orient}"
-
-    def _draw_own_grid(
-        self,
-        screen: pygame.Surface,
-        origin: tuple[int, int],
-        grid: BattleGrid,
-    ) -> None:
-        """Draw the player's own grid — ships visible, incoming hits/misses shown."""
-        ox, oy = origin
-        cell = self.cell
-
-        for row in range(self.grid_n):
-            for col in range(self.grid_n):
-                rect = pygame.Rect(ox + col * cell, oy + row * cell, cell, cell)
-                tile = grid.own[row][col]
-                water_key = "water_dark" if (row + col) % 2 == 0 else "water_light"
-                water_color = COLORS["water"] if (row + col) % 2 == 0 else COLORS["water_light"]
-
-                if tile == TileState.WATER or tile == TileState.CHEST:
-                    self._blit_or_fill(screen, water_key, rect, water_color)
-                    if tile == TileState.CHEST and "chest_hidden" in self._sprites:
-                        # Own grid shows chest to the player (but not to enemy tracking grid)
-                        screen.blit(self._sprites["chest_hidden"], rect.topleft)
-                elif tile == TileState.SHIP:
-                    # Draw water underneath, then ship sprite on top
-                    self._blit_or_fill(screen, water_key, rect, water_color)
-                    ship_key = self._get_ship_sprite_key(grid, col, row)
-                    if ship_key and ship_key in self._sprites:
-                        screen.blit(self._sprites[ship_key], rect.topleft)
-                    else:
-                        ship = grid.get_ship_at(col, row)
-                        color = ship.color if ship else COLORS["ship"]
-                        screen.fill(color, rect)
-                elif tile == TileState.HIT:
-                    self._blit_or_fill(screen, water_key, rect, water_color)
-                    # Draw damage overlay then hit marker
-                    if "damage_overlay" in self._sprites:
-                        screen.blit(self._sprites["damage_overlay"], rect.topleft)
-                    if "hit_marker" in self._sprites:
-                        screen.blit(self._sprites["hit_marker"], rect.topleft)
-                    else:
-                        self._draw_x(screen, rect, COLORS["hit_marker"])
-                elif tile == TileState.MISS:
-                    self._blit_or_fill(screen, water_key, rect, water_color)
-                    if "miss_marker" in self._sprites:
-                        screen.blit(self._sprites["miss_marker"], rect.topleft)
-                    else:
-                        self._draw_dot(screen, rect, COLORS["miss_marker"])
-                else:
-                    self._blit_or_fill(screen, water_key, rect, water_color)
-
-                pygame.draw.rect(screen, COLORS["grid_line"], rect, 1)
-
-    def _draw_tracking_grid(
-        self,
-        screen: pygame.Surface,
-        origin: tuple[int, int],
-        grid: BattleGrid,
-    ) -> None:
-        """Draw the tracking grid — what the player knows about the enemy."""
-        ox, oy = origin
-        cell = self.cell
-
-        for row in range(self.grid_n):
-            for col in range(self.grid_n):
-                rect = pygame.Rect(ox + col * cell, oy + row * cell, cell, cell)
-                tile = grid.tracking[row][col]
-                water_key = "water_dark" if (row + col) % 2 == 0 else "water_light"
-                water_color = COLORS["water"] if (row + col) % 2 == 0 else COLORS["water_light"]
-
-                # Base water tile
-                self._blit_or_fill(screen, water_key, rect, water_color)
-
-                # Overlays for hits/misses
-                if tile == TileState.HIT:
-                    if "hit_marker" in self._sprites:
-                        screen.blit(self._sprites["hit_marker"], rect.topleft)
-                    else:
-                        self._draw_x(screen, rect, COLORS["hit_marker"])
-                elif tile == TileState.MISS:
-                    if "miss_marker" in self._sprites:
-                        screen.blit(self._sprites["miss_marker"], rect.topleft)
-                    else:
-                        self._draw_dot(screen, rect, COLORS["miss_marker"])
-                elif tile == TileState.UNKNOWN:
-                    # Fog of war on unknown tiles
-                    if "fog" in self._sprites:
-                        screen.blit(self._sprites["fog"], rect.topleft)
-
-                pygame.draw.rect(screen, COLORS["grid_line"], rect, 1)
-
-    def _draw_labels(
-        self,
-        screen: pygame.Surface,
-        origin: tuple[int, int],
-        title: str,
-    ) -> None:
-        """Draw title, column letters, and row numbers around a grid."""
-        ox, oy = origin
-        cell = self.cell
-
-        # Title above labels
-        title_surf = self.font.render(title, True, COLORS["label"])
-        screen.blit(title_surf, (ox, oy - self.label_margin - self.title_height + 4))
-
-        for i in range(self.grid_n):
-            # Column labels (A-J) above grid
-            label = self.font_small.render(COLUMN_LABELS[i], True, COLORS["label"])
-            screen.blit(label, (ox + i * cell + cell // 2 - label.get_width() // 2, oy - 14))
-
-            # Row labels (1-10) to the left
-            label = self.font_small.render(str(i + 1), True, COLORS["label"])
-            screen.blit(label, (ox - self.label_margin + 4, oy + i * cell + cell // 2 - label.get_height() // 2))
-
-    # ------------------------------------------------------------------
-    # Placement helpers
-    # ------------------------------------------------------------------
-
-    def _draw_ship_roster(
-        self,
-        screen: pygame.Surface,
-        templates: list,
-        current_idx: int | None,
-        placed: list[str],
-    ) -> None:
-        """Draw the ship selection roster on the side panel."""
-        ox = self.side_panel_x
-        oy = self.bottom_origin[1]
-
-        header = self.font.render("SHIPS", True, COLORS["label"])
-        screen.blit(header, (ox, oy - 26))
-
-        for i, tmpl in enumerate(templates):
-            y = oy + i * 45
-            is_placed = tmpl.ship_id in placed
-            is_selected = (i == current_idx)
-
-            color = COLORS["text_dim"] if is_placed else COLORS["text"]
-            if is_selected:
-                color = COLORS["cursor"]
-            prefix = "[x] " if is_placed else "[ ] "
-            name_surf = self.font.render(f"{prefix}{tmpl.name} ({tmpl.length})", True, color)
-            screen.blit(name_surf, (ox, y))
-
-            # Ship preview bar
-            for s in range(tmpl.length):
-                r = pygame.Rect(ox + s * 18, y + 20, 16, 10)
-                bar_color = COLORS["text_dim"] if is_placed else tuple(tmpl.color)
-                screen.fill(bar_color, r)
-                pygame.draw.rect(screen, COLORS["grid_line"], r, 1)
-
-    def _draw_ship_preview(
-        self,
-        screen: pygame.Surface,
-        origin: tuple[int, int],
-        cursor_pos: tuple[int, int],
-        template,
-        horizontal: bool,
-        grid: BattleGrid,
-    ) -> None:
-        """Draw a ghost preview of ship placement."""
-        ox, oy = origin
-        cell = self.cell
-        gx, gy = cursor_pos
-        valid = grid.can_place_ship(template, gx, gy, horizontal)
-
-        for i in range(template.length):
-            cx, cy = (gx + i, gy) if horizontal else (gx, gy + i)
-
-            if 0 <= cx < self.grid_n and 0 <= cy < self.grid_n:
-                rect = pygame.Rect(ox + cx * cell, oy + cy * cell, cell, cell)
-                ghost = pygame.Surface((cell, cell), pygame.SRCALPHA)
-                ghost.fill((50, 200, 50, 100) if valid else (200, 50, 50, 100))
-                screen.blit(ghost, rect.topleft)
-                border_color = (255, 255, 255) if valid else (255, 100, 100)
-                pygame.draw.rect(screen, border_color, rect, 2)
-
-    def _draw_placement_instructions(self, screen: pygame.Surface) -> None:
-        ox = self.side_panel_x
-        y = self.bottom_origin[1] + 260
-
-        instructions = [
-            "1-5: Select ship",
-            "R / Right-click: Rotate",
-            "Left-click grid: Place",
-            "All placed -> Battle!",
-        ]
-        for i, text in enumerate(instructions):
-            surf = self.font_small.render(text, True, COLORS["text_dim"])
-            screen.blit(surf, (ox, y + i * 16))
-
-    # ------------------------------------------------------------------
-    # Battle side panel
-    # ------------------------------------------------------------------
-
-    def _draw_battle_side_panel(
-        self,
-        screen: pygame.Surface,
-        is_player_turn: bool,
-        own_remaining: int,
-        enemy_remaining: int,
-        inventory: Inventory | None = None,
-        currency: Currency | None = None,
-        selected_item: Item | None = None,
-        awaiting_target: bool = False,
-    ) -> None:
-        from engine.items import RARITY_COLORS
-
-        ox = self.side_panel_x
-        oy = self.top_origin[1]
-        panel_w = self.side_panel_w - 10
-
-        # --- Row 1: Turn indicator (full width of panel) ---
-        turn_key = "turn_yours" if is_player_turn else "turn_enemy"
-        if turn_key in self._sprites:
-            turn_sprite = pygame.transform.smoothscale(self._sprites[turn_key], (panel_w, 40))
-            screen.blit(turn_sprite, (ox, oy))
-        else:
-            turn_text = "YOUR TURN" if is_player_turn else "ENEMY TURN"
-            turn_color = COLORS["cursor"] if is_player_turn else COLORS["text_dim"]
-            screen.blit(self.font_large.render(turn_text, True, turn_color), (ox, oy))
-        y = oy + 48
-
-        # --- Row 2: Portrait + ship counters side-by-side ---
-        portrait_right = ox + panel_w
-        portrait_size = 72
-        if self._enemy_portrait and self._enemy_portrait in self._sprites:
-            portrait = self._sprites[self._enemy_portrait]
-            screen.blit(portrait, (portrait_right - portrait_size, y))
-
-        text_x = ox
-        screen.blit(self.font.render("Enemy ships", True, COLORS["hit_marker"]), (text_x, y))
-        screen.blit(self.font_large.render(str(enemy_remaining), True, COLORS["hit_marker"]), (text_x, y + 18))
-        screen.blit(self.font.render("Your ships", True, COLORS["text"]), (text_x, y + 44))
-        screen.blit(self.font_large.render(str(own_remaining), True, COLORS["text"]), (text_x, y + 62))
-
-        # NPC name + difficulty under the portrait (right-aligned).
-        if self._enemy_name:
-            name_surf = self.font_small.render(self._enemy_name, True, COLORS["text"])
-            nx = portrait_right - name_surf.get_width()
-            screen.blit(name_surf, (nx, y + portrait_size))
-            if self._enemy_difficulty:
-                diff_color = {
-                    "easy": (120, 200, 120),
-                    "medium": (230, 200, 100),
-                    "hard": (230, 110, 110),
-                }.get(self._enemy_difficulty, COLORS["text_dim"])
-                diff_surf = self.font_small.render(self._enemy_difficulty.upper(), True, diff_color)
-                dx = portrait_right - diff_surf.get_width()
-                screen.blit(diff_surf, (dx, y + portrait_size + 14))
-        y += portrait_size + 28
-
-        # --- Row 3: Currency (gold + dice on one line) ---
-        if currency is not None:
-            gold_color = (255, 215, 0)
-            cx = ox
-            if "currency_gold" in self._sprites:
-                screen.blit(self._sprites["currency_gold"], (cx, y - 4))
-                screen.blit(self.font.render(str(currency.gold), True, gold_color), (cx + 28, y))
-            else:
-                screen.blit(self.font.render(f"Gold: {currency.gold}", True, gold_color), (cx, y))
-            cx += 100
-            if "currency_dice" in self._sprites:
-                screen.blit(self._sprites["currency_dice"], (cx, y - 4))
-                screen.blit(self.font.render(str(currency.liars_dice), True, COLORS["text"]), (cx + 28, y))
-            else:
-                screen.blit(self.font.render(f"Dice: {currency.liars_dice}", True, COLORS["text"]), (cx, y))
-            y += 30
-
-        # --- Row 4: Selected item / active weapon ---
-        sel_name = selected_item.name if selected_item else "Standard Shot"
-        sel_color = selected_item.color if selected_item else COLORS["text_dim"]
-        screen.blit(self.font_small.render("Selected:", True, COLORS["label"]), (ox, y))
-        screen.blit(self.font.render(sel_name, True, sel_color), (ox, y + 14))
-        if awaiting_target and selected_item is not None:
-            hint = "Click your fleet to apply"
-            screen.blit(self.font_small.render(hint, True, COLORS["cursor"]), (ox, y + 32))
-        y += 52
-
-        # --- Row 5: Inventory grid (4 cols × 2 rows, 36px slots) ---
-        self._inv_slot_rects = []
-        if inventory is not None:
-            slot_size = 36
-            slot_gap = 4
-            cols = 4
-            inv_w = cols * slot_size + (cols - 1) * slot_gap + 8
-            inv_h = 2 * slot_size + slot_gap + 28
-
-            if "inventory_bg" in self._sprites:
-                inv_bg = pygame.transform.smoothscale(self._sprites["inventory_bg"], (inv_w, inv_h))
-                screen.blit(inv_bg, (ox - 4, y - 4))
-            screen.blit(self.font_small.render("Inventory  (1-8 select, Q clear, X discard)", True, COLORS["label"]), (ox, y))
-            y += 18
-
-            for i, slot in enumerate(inventory.slots):
-                row_i = i // cols
-                col_i = i % cols
-                rx = ox + col_i * (slot_size + slot_gap)
-                ry = y + row_i * (slot_size + slot_gap)
-                rect = pygame.Rect(rx, ry, slot_size, slot_size)
-                self._inv_slot_rects.append(rect)
-
-                is_selected = (selected_item is not None and slot is selected_item)
-
-                if slot is not None:
-                    frame_key = f"slot_{slot.rarity.value}"
-                    if frame_key in self._sprites:
-                        framed = pygame.transform.smoothscale(self._sprites[frame_key], (slot_size, slot_size))
-                        screen.blit(framed, rect.topleft)
-                    else:
-                        rarity_color = RARITY_COLORS.get(slot.rarity.value, (100, 100, 100))
-                        screen.fill(rarity_color, rect)
-                    icon = self._icon_for(slot)
-                    if icon is not None:
-                        icon_scaled = pygame.transform.smoothscale(icon, (slot_size - 8, slot_size - 8))
-                        screen.blit(icon_scaled, (rx + 4, ry + 4))
-                    else:
-                        letter = self.font.render(slot.name[0], True, (0, 0, 0))
-                        screen.blit(letter, (rx + slot_size // 2 - letter.get_width() // 2,
-                                             ry + slot_size // 2 - letter.get_height() // 2))
-                    # Uses counter in corner (skip for unlimited)
-                    if slot.uses > 0:
-                        u = self.font_small.render(str(slot.uses), True, (255, 255, 255))
-                        u_bg = pygame.Rect(rx + slot_size - u.get_width() - 4, ry + 2, u.get_width() + 4, u.get_height())
-                        screen.fill((0, 0, 0), u_bg)
-                        screen.blit(u, u_bg.topleft)
-                else:
-                    if "slot_empty" in self._sprites:
-                        empty = pygame.transform.smoothscale(self._sprites["slot_empty"], (slot_size, slot_size))
-                        screen.blit(empty, rect.topleft)
-                    else:
-                        screen.fill((30, 35, 50), rect)
-
-                border = COLORS["cursor"] if is_selected else COLORS["grid_line"]
-                pygame.draw.rect(screen, border, rect, 2 if is_selected else 1)
-
-                # Slot number label
-                num_surf = self.font_small.render(str(i + 1), True, COLORS["text"])
-                num_bg = pygame.Rect(rx + 1, ry + 1, num_surf.get_width() + 2, num_surf.get_height())
-                screen.fill((0, 0, 0), num_bg)
-                screen.blit(num_surf, (rx + 2, ry + 1))
-
-    # ------------------------------------------------------------------
-    # HUD (message log)
-    # ------------------------------------------------------------------
-
-    def _draw_hud(self, screen: pygame.Surface) -> None:
-        hud_y = self.win_h - self.hud_height
-        hud_rect = pygame.Rect(0, hud_y, self.win_w, self.hud_height)
-        if "hud_bg" in self._sprites:
-            screen.blit(self._sprites["hud_bg"], (0, hud_y))
-        else:
-            screen.fill(COLORS["hud_bg"], hud_rect)
-        pygame.draw.line(screen, COLORS["grid_line"], (0, hud_y), (self.win_w, hud_y), 1)
-
-        for i, (text, color) in enumerate(self.messages):
-            surf = self.font.render(text, True, color)
-            screen.blit(surf, (self.padding, hud_y + 8 + i * 22))
-
-    # ------------------------------------------------------------------
-    # Drawing primitives
-    # ------------------------------------------------------------------
-
-    def _draw_x(self, screen: pygame.Surface, rect: pygame.Rect, color: tuple) -> None:
-        m = 7
-        pygame.draw.line(screen, color, (rect.x + m, rect.y + m), (rect.right - m, rect.bottom - m), 3)
-        pygame.draw.line(screen, color, (rect.right - m, rect.y + m), (rect.x + m, rect.bottom - m), 3)
-
-    def _draw_dot(self, screen: pygame.Surface, rect: pygame.Rect, color: tuple) -> None:
-        pygame.draw.circle(screen, color, rect.center, 4)
-
-    # ------------------------------------------------------------------
-    # Tooltips
+    # Tooltip
     # ------------------------------------------------------------------
 
     def draw_tooltip(self, screen: pygame.Surface, item, mx: int, my: int) -> None:
-        """Draw a tooltip box for an item near the mouse position."""
         from engine.items import RARITY_COLORS
 
         if item is None:
             return
-
-        rarity_color = RARITY_COLORS.get(item.rarity.value, (150, 150, 150))
+        rarity_color = RARITY_COLORS.get(item.rarity.value, th.TEXT_DIM)
         lines = [
             (item.name, rarity_color),
             (item.rarity.value.upper(), rarity_color),
-            (item.description, COLORS["text_dim"]),
+            (item.description, th.TEXT_DIM),
         ]
         if item.uses > 0:
-            lines.append((f"Uses: {item.uses}", COLORS["text_dim"]))
+            lines.append((f"Uses: {item.uses}", th.TEXT_DIM))
         elif item.uses == -1:
-            lines.append(("Unlimited uses", COLORS["text_dim"]))
+            lines.append(("Unlimited uses", th.TEXT_DIM))
 
-        # Measure tooltip size
         line_h = 16
         pad = 8
         max_w = 0
         rendered = []
         for text, color in lines:
-            surf = self.font_small.render(text, True, color)
+            surf = th.Fonts.mono_small.render(text, True, color)
             rendered.append(surf)
             max_w = max(max_w, surf.get_width())
-
         tip_w = max_w + pad * 2
         tip_h = len(rendered) * line_h + pad * 2
 
-        # Position: above and to the right of cursor, clamped to screen
         tx = mx + 12
         ty = my - tip_h - 4
-        if tx + tip_w > self.win_w:
+        if tx + tip_w > self.layout.win_w:
             tx = mx - tip_w - 4
         if ty < 0:
             ty = my + 20
 
-        # Draw background (skinned if asset exists)
         bg_rect = pygame.Rect(tx, ty, tip_w, tip_h)
-        if "tooltip_bg" in self._sprites:
-            scaled = pygame.transform.smoothscale(self._sprites["tooltip_bg"], (tip_w, tip_h))
-            screen.blit(scaled, bg_rect.topleft)
-        else:
-            pygame.draw.rect(screen, (25, 30, 50), bg_rect)
+        pygame.draw.rect(screen, th.PANEL_BG_DARK, bg_rect)
         pygame.draw.rect(screen, rarity_color, bg_rect, 1)
-
-        # Rarity bar at top
         pygame.draw.rect(screen, rarity_color, pygame.Rect(tx, ty, tip_w, 2))
-
-        # Draw text
         for i, surf in enumerate(rendered):
             screen.blit(surf, (tx + pad, ty + pad + i * line_h))
