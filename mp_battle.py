@@ -187,6 +187,17 @@ def _wire_subscribers(engine: Engine, renderer: BattleRenderer, audio,
     def on_shot(event: ShotFired) -> None:
         coord = f"{chr(65 + event.x)}{event.y + 1}"
         which = "top" if event.shooter_id == local_id else "bottom"
+        # Local shots get an animated projectile (~320ms) that needs to
+        # *land* before the impact VFX fires. Opponent shots only show an
+        # informational badge, so resolve immediately.
+        is_local_shot = event.shooter_id == local_id
+        vfx_delay = 280 if is_local_shot else 0
+        sfx_delay_lo, sfx_delay_hi = (300, 340) if is_local_shot else (100, 150)
+        # Show the opponent's incoming-fire indicator the moment we hear about
+        # their shot. ShotFired doesn't carry a weapon_id today (MP fires
+        # standard_shot only), so the badge falls back to the standard icon.
+        if not is_local_shot:
+            renderer.start_enemy_shot_indicator(None)
         sk = streak.setdefault(
             event.shooter_id, {"miss_since_sink": 0, "mult": 1.0},
         )
@@ -203,13 +214,13 @@ def _wire_subscribers(engine: Engine, renderer: BattleRenderer, audio,
 
         if event.hit:
             audio.play_delayed(
-                random.choice(HIT_SFX_POOL), random.randint(100, 150),
+                random.choice(HIT_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi),
             )
-            renderer.spawn_effect("explosion", event.x, event.y, which, 500)
+            renderer.spawn_effect("explosion", event.x, event.y, which, 500, delay_ms=vfx_delay)
             if event.sunk_ship:
                 audio.play("ship_sunk")
                 renderer.spawn_effect(
-                    "ship_sinking", event.x, event.y, which, 900,
+                    "ship_sinking", event.x, event.y, which, 900, delay_ms=vfx_delay,
                 )
                 clean = sk["miss_since_sink"] == 0
                 sk["mult"] = sk["mult"] + 0.2 if clean else 1.0
@@ -239,9 +250,9 @@ def _wire_subscribers(engine: Engine, renderer: BattleRenderer, audio,
             renderer.add_message(msg, color)
         else:
             audio.play_delayed(
-                random.choice(MISS_SFX_POOL), random.randint(100, 150),
+                random.choice(MISS_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi),
             )
-            renderer.spawn_effect("splash", event.x, event.y, which, 350)
+            renderer.spawn_effect("splash", event.x, event.y, which, 350, delay_ms=vfx_delay)
             who = "You" if event.shooter_id == local_id else "Opponent"
             renderer.add_message(
                 f"{who} miss at {coord}.", (150, 150, 170),
@@ -598,6 +609,7 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
         if shot_coord is not None:
             px, py = shot_coord
             audio.play("cannon")
+            renderer.start_player_shot(None, px, py)
             action = UseWeaponAction(
                 entity_id=local_id, target_id=opponent_id,
                 x=px, y=py, weapon_id="standard_shot",
