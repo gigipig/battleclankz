@@ -216,12 +216,48 @@ class ShieldAllAction(Action):
         )
 
 
+# ---------------------------------------------------------------------------
+# Game-rule helper: movement & repair clear miss markers
+# ---------------------------------------------------------------------------
+#
+# Every relocation- or repair-style effect erases the MISS markers on the
+# actor's own grid (and mirrors that on each opposing fleet's tracking grid).
+# This is the *cost* of healing/moving — the opponent loses the search pins
+# they earned. RepairAction and MoveShipAction call this helper after a
+# successful mutation; future relocators (e.g. SwapShipsAction for Siren
+# Song) should call it too so the rule stays uniform.
+
+def _apply_movement_clears_misses(world: "World", bus: "EventBus", entity_id: int) -> None:
+    """Apply the movement/repair clears-misses rule. See module docstring."""
+    from engine.events import MissesCleared
+    from entities.components import Fleet
+
+    own_fleet = world.get_component(entity_id, Fleet)
+    if own_fleet is None:
+        return
+    cleared = own_fleet.grid.clear_misses()
+    if not cleared:
+        return
+    # The actor sees the misses on their own grid fade.
+    bus.emit(MissesCleared(entity_id=entity_id, tiles=list(cleared)))
+    # Every opposing fleet had those same coords pinned as misses on their
+    # tracking grid — revert them to UNKNOWN so they can re-shoot.
+    for other_id, other_fleet in world.query(Fleet):
+        if other_id == entity_id:
+            continue
+        mirrored = other_fleet.grid.clear_tracking_at(cleared)
+        if mirrored:
+            bus.emit(MissesCleared(entity_id=other_id, tiles=list(mirrored)))
+
+
 @register_action
 @dataclass
 class RepairAction(Action):
     """Patch one damaged segment on the ship at (x, y) on this entity's grid.
 
-    Used by Villager Crew (`repair` effect).
+    Used by Villager Crew (`repair` effect). Applying this also wipes every
+    MISS marker on the actor's grid (and the corresponding tracking misses
+    on opposing grids) — see ``_apply_movement_clears_misses``.
     """
     x: int = 0
     y: int = 0
@@ -242,6 +278,7 @@ class RepairAction(Action):
         for sx, sy in ship.segments:
             if grid.own[sy][sx] == TileState.HIT:
                 grid.own[sy][sx] = TileState.SHIP
+                _apply_movement_clears_misses(world, bus, self.entity_id)
                 return ActionResult.success(
                     f"Crew patched {ship.name} at ({sx},{sy}).",
                     ship_name=ship.name, sx=sx, sy=sy,
@@ -256,6 +293,9 @@ class MoveShipAction(Action):
 
     Used by Full Steam Ahead / Reverse Engines (`move_ship` effect).
     Requires the ship to be undamaged and the destination clear.
+    Successful moves also wipe every MISS marker on the actor's grid (and
+    the corresponding tracking misses on opposing grids) —
+    see ``_apply_movement_clears_misses``.
     """
     x: int = 0
     y: int = 0
@@ -297,6 +337,7 @@ class MoveShipAction(Action):
         ship.y += dy
         for sx, sy in ship.segments:
             grid.own[sy][sx] = TileState.SHIP
+        _apply_movement_clears_misses(world, bus, self.entity_id)
         return ActionResult.success(
             f"{ship.name} moved.",
             ship_name=ship.name,

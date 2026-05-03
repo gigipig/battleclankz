@@ -95,6 +95,34 @@ A1 (schema) → A2 (new items use new schema) → A3-A5 (balance edits) → A6 (
 
 ---
 
+## Game rule — movement/repair clears miss markers
+
+Every relocation- or repair-style effect a fleet uses on itself has the same
+visibility cost: it erases **every** MISS marker on the actor's own grid,
+and mirrors that erase on each opposing fleet's tracking grid. The opponent
+loses the search information they earned at those tiles.
+
+- Game-rule primitives live in `engine/grid.py`: `clear_misses()` (own grid)
+  and `clear_tracking_at(tiles)` (mirror).
+- Orchestrated by `_apply_movement_clears_misses(world, bus, entity_id)` in
+  `engine/actions.py`. Currently called by `RepairAction` and `MoveShipAction`
+  after a successful mutation. Future relocators (e.g. the planned
+  `SwapShipsAction` for Siren Song) **must** call it too — keeping the rule
+  uniform is the whole point.
+- Emits one `MissesCleared(entity_id, tiles)` event per affected fleet.
+- Renderer (`engine/battle_renderer.py`): `start_miss_fade(kind, tiles)`
+  drives a 3-second linear-alpha cyan-ring overlay (peaks at 140/255 — kept
+  subtle on purpose) on the panel where the misses sat (`"own"` =
+  bottom panel, `"tracking"` = top panel).
+- Audio: `audio.play("whoosh")` (assets/sfx/acceleration.wav) on each
+  emission.
+- Excluded by design: `shield`, `shield_all`, `phase_ship`, `reveal_ship`.
+  Shields are defensive, not relocation; reveal is informational. If
+  `phase_ship` later becomes "re-roll position" rather than "extra shield",
+  it should opt into the rule via the same helper.
+
+---
+
 ## Guiding constraints
 
 - **Don't break the ECS / action / network layers.** All changes must remain compatible with the host-authoritative `Action` flow (`network/peer.py` + `network/protocol.py`). Rendering changes never alter authoritative state.

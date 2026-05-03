@@ -280,6 +280,43 @@ class BattleGrid:
                     return False
         return True
 
+    # ------------------------------------------------------------------
+    # Movement/repair side-effect: clearing miss markers
+    # ------------------------------------------------------------------
+    #
+    # Game rule: any movement or repair effect a fleet uses on itself
+    # erases every MISS marker on that fleet's own grid (and the matching
+    # entries on opposing tracking grids). The cost: opponents lose the
+    # search information they had built up. The methods below are the
+    # primitive both halves of that rule are built on; ``actions.py``
+    # orchestrates the cross-grid mirror.
+
+    def clear_misses(self) -> list[tuple[int, int]]:
+        """Reset every MISS tile on this own grid back to WATER.
+
+        Returns the list of cleared (x, y) positions so callers can mirror
+        the change on opposing tracking grids and feed the renderer's fade
+        animation.
+        """
+        cleared: list[tuple[int, int]] = []
+        for ry in range(self.size):
+            for cx in range(self.size):
+                if self.own[ry][cx] == TileState.MISS:
+                    self.own[ry][cx] = TileState.WATER
+                    cleared.append((cx, ry))
+        return cleared
+
+    def clear_tracking_at(self, tiles: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Reset tracking entries at ``tiles`` back to UNKNOWN where they
+        currently show MISS. Returns the subset that actually changed —
+        the renderer fades only real reverts, not no-ops."""
+        cleared: list[tuple[int, int]] = []
+        for x, y in tiles:
+            if self.in_bounds(x, y) and self.tracking[y][x] == TileState.MISS:
+                self.tracking[y][x] = TileState.UNKNOWN
+                cleared.append((x, y))
+        return cleared
+
     def move_ship(self, ship: Ship, distance: int) -> bool:
         """Move a ship by `distance` tiles. Returns True if successful."""
         if not self.can_move_ship(ship, distance):

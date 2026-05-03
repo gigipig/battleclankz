@@ -149,6 +149,14 @@ class BattleRenderer:
         self._powerup_items: list[object | None] = []
         self._button_rects: dict[str, pygame.Rect] = {}
 
+        # Fading miss-markers — the visual side of the movement/repair
+        # clears-misses rule. Keyed by (panel_kind, x, y) where panel_kind
+        # is "own" (bottom panel) or "tracking" (top panel). Value is the
+        # remaining lifetime in ms. Decremented each frame in
+        # ``_draw_and_tick_effects``.
+        self._miss_fades: dict[tuple[str, int, int], int] = {}
+        self.MISS_FADE_MS = 3000
+
     # ------------------------------------------------------------------
     # Backward-compat shims (mp_battle.py + main.py still read these)
     # ------------------------------------------------------------------
@@ -368,6 +376,26 @@ class BattleRenderer:
             return
         self._effects.append(Effect(sprite_key, col, row, which, lifetime_ms))
 
+    def start_miss_fade(
+        self,
+        kind: str,
+        tiles: list[tuple[int, int]],
+        duration_ms: int | None = None,
+    ) -> None:
+        """Begin a subtle fade-out at each tile to communicate that a
+        movement or repair effect erased the miss marker that used to live
+        there.
+
+        ``kind`` is ``"own"`` (bottom panel — your fleet) or ``"tracking"``
+        (top panel — your view of the opponent). Re-fading an already-fading
+        tile resets its lifetime, which is fine — successive heals stack
+        cleanly.
+        """
+        if duration_ms is None:
+            duration_ms = self.MISS_FADE_MS
+        for x, y in tiles:
+            self._miss_fades[(kind, int(x), int(y))] = int(duration_ms)
+
     def new_enemy_portrait(self, portrait_key: str | None = None) -> None:
         import random as _r
         if portrait_key and portrait_key in self._sprites:
@@ -550,6 +578,13 @@ class BattleRenderer:
                         if "chest_hidden" in self._sprites:
                             screen.blit(self._sprites["chest_hidden"], rect.topleft)
 
+                # Movement/repair fade: a MISS marker that was just cleared
+                # lingers on top of the cell at decreasing alpha for ~3s.
+                fade_key = ("tracking" if tracking else "own", col, row)
+                fade_remaining = self._miss_fades.get(fade_key)
+                if fade_remaining is not None and fade_remaining > 0:
+                    self._draw_miss_fade(screen, rect, fade_remaining)
+
                 pygame.draw.rect(screen, th.GRID_LINE_DIM, rect, 1)
 
     def _draw_ship_segment(
@@ -591,6 +626,22 @@ class BattleRenderer:
         cx, cy = rect.center
         r = max(5, rect.w // 4)
         pygame.draw.circle(screen, th.ACCENT_CYAN, (cx, cy), r, 2)
+
+    def _draw_miss_fade(self, screen: pygame.Surface, rect: pygame.Rect, remaining_ms: int) -> None:
+        """Draw a fading miss-ring on a cell that was just cleared by a
+        movement/repair effect. Subtle by design: starts well below full
+        alpha and decays linearly to invisible over MISS_FADE_MS."""
+        ratio = max(0.0, min(1.0, remaining_ms / float(self.MISS_FADE_MS)))
+        alpha = int(140 * ratio)  # peak 140/255 — visible but quiet
+        if alpha <= 0:
+            return
+        cs = rect.w
+        surf = pygame.Surface((cs, cs), pygame.SRCALPHA)
+        cx, cy = cs // 2, cs // 2
+        r = max(5, cs // 4)
+        color = (*th.ACCENT_CYAN, alpha)
+        pygame.draw.circle(surf, color, (cx, cy), r, 2)
+        screen.blit(surf, rect.topleft)
 
     def _draw_cursor(self, screen: pygame.Surface, cursor_pos: tuple[int, int], on: str) -> None:
         gx, gy = cursor_pos
@@ -1076,6 +1127,15 @@ class BattleRenderer:
                 alive.append(eff)
         self._effects = alive
 
+        # Tick the movement/repair miss fades. Drawing already happened in
+        # _draw_grid_panel; this just ages each entry and drops the dead.
+        if self._miss_fades:
+            self._miss_fades = {
+                k: rem - dt
+                for k, rem in self._miss_fades.items()
+                if rem - dt > 0
+            }
+
     # ------------------------------------------------------------------
     # Placement screen
     # ------------------------------------------------------------------
@@ -1344,7 +1404,11 @@ class BattleRenderer:
         if hasattr(self, "_shop_inv_rects"):
             for i, rect in enumerate(self._shop_inv_rects):
                 if rect.collidepoint(mouse_pos) and i < len(inventory.slots) and inventory.slots[i] is not None:
-                    self.draw_tooltip(screen, inventory.slots[i], mouse_pos[0], mouse_pos[1])
+                    # Shop context — show the right-click sell value alongside item info.
+                    self.draw_tooltip(
+                        screen, inventory.slots[i], mouse_pos[0], mouse_pos[1],
+                        show_sell_value=True,
+                    )
                     break
 
         pygame.display.flip()
@@ -1424,8 +1488,15 @@ class BattleRenderer:
     # Tooltip
     # ------------------------------------------------------------------
 
-    def draw_tooltip(self, screen: pygame.Surface, item, mx: int, my: int) -> None:
-        from engine.items import RARITY_COLORS
+    def draw_tooltip(
+        self,
+        screen: pygame.Surface,
+        item,
+        mx: int,
+        my: int,
+        show_sell_value: bool = False,
+    ) -> None:
+        from engine.items import RARITY_COLORS, get_shop_price
 
         if item is None:
             return
@@ -1439,6 +1510,10 @@ class BattleRenderer:
             lines.append((f"Uses: {item.uses}", th.TEXT_DIM))
         elif item.uses == -1:
             lines.append(("Unlimited uses", th.TEXT_DIM))
+        if show_sell_value:
+            # Mirrors SellAction: half of the buy price, floored to 1g.
+            sale = max(1, get_shop_price(item) // 2)
+            lines.append((f"Sell: {sale}g  (right-click)", th.ACCENT_GOLD))
 
         line_h = 16
         pad = 8

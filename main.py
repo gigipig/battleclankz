@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import pygame
 
 from engine.ecs import World
-from engine.events import EventBus, ShotFired, BattleOver, ChestRevealed
+from engine.events import EventBus, ShotFired, BattleOver, ChestRevealed, MissesCleared
 from engine.game_state import StateStack, State
 from engine.grid import BattleGrid, TileState, load_ship_templates
 from engine.battle_renderer import BattleRenderer
@@ -640,9 +640,39 @@ def main() -> None:
             audio.play_music("assets/music/defeat.ogg", loops=0)
             npc_say("victory")
 
+    def on_misses_cleared(event: MissesCleared) -> None:
+        """Movement/repair clears-misses rule — drive the renderer fade,
+        SFX, and a battle-log line so the player can actually tell that
+        the opponent did something. The fade alone is intentionally
+        subtle, so the message is what answers "wait, what just changed?"
+        when the NPC repositions or repairs.
+
+        Player as actor → fade misses on the bottom (own) panel.
+        NPC as actor → the player's tracking grid is what changed, so fade
+        misses on the top panel.
+        """
+        if not event.tiles:
+            return
+        n = len(event.tiles)
+        if event.entity_id == player_id:
+            renderer.start_miss_fade("own", list(event.tiles))
+            audio.play("whoosh")
+            renderer.add_message(
+                f"Fleet repositioned — {n} miss mark{'s' if n != 1 else ''} cleared.",
+                (90, 200, 230),
+            )
+        elif event.entity_id == npc_id:
+            renderer.start_miss_fade("tracking", list(event.tiles))
+            audio.play("whoosh")
+            renderer.add_message(
+                f"Enemy repositioned! {n} of your tracking mark{'s' if n != 1 else ''} erased.",
+                (240, 130, 90),
+            )
+
     bus.on(ShotFired, on_shot)
     bus.on(ChestRevealed, on_chest)
     bus.on(BattleOver, on_battle_over)
+    bus.on(MissesCleared, on_misses_cleared)
 
     from engine.audio import MUSIC_END_EVENT
 
@@ -1051,6 +1081,7 @@ def main() -> None:
                     bus.on(ShotFired, on_shot)
                     bus.on(ChestRevealed, on_chest)
                     bus.on(BattleOver, on_battle_over)
+                    bus.on(MissesCleared, on_misses_cleared)
 
         # ---------------------------------------------------------------
         # REWARDS — pick 1 of 3

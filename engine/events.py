@@ -201,3 +201,22 @@ class PowerupUsed(Event):
 class BattleOver(Event):
     winner_id: int = 0
     loser_id: int = 0
+
+
+@dataclass
+class MissesCleared(Event):
+    """Movement or repair effect erased MISS markers from a fleet's view.
+
+    The actor (``entity_id``) used a relocation or repair item; per the game
+    rule those effects wipe *every* miss-marker the actor has accumulated on
+    their own board, and mirror the change onto each opposing tracking grid
+    (so the opponent loses that search information too). Listeners fade the
+    cleared markers on whichever panel the player is currently viewing and
+    play the accompanying SFX.
+
+    The event fires once per *affected* fleet, not once per item use:
+      - one emission with ``entity_id = actor`` for the actor's own grid
+      - one emission per opposing fleet whose tracking actually changed
+    """
+    entity_id: int = 0
+    tiles: list = field(default_factory=list)  # list[tuple[int, int]]
