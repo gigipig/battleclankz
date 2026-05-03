@@ -288,25 +288,37 @@ Mostly landed. What's left is polish — bank for later, return only when iterat
 
 ## Side notes — later ideas
 
-### Weapon-fire splash animation + gun assets on ships
+### Weapon-fire splash animation *(landed — commit ea42320)*
 
-We have a large untapped pool of modern/sci-fi gun sprites in `Assets-Named/`
-(~41 files: ak74, minigun, flaregun, atomicminigun, scopedfuturerifle, etc.)
-plus 170 unsorted in `Assets-Unique/`. Two ways to put them on screen:
+Big weapon icon centered over the firing-target grid panel, ~500ms
+(scale-in / hold / fade-grow). Reads `item.image2` if set, else
+`item.image`, else falls back to `weapon_standard`. Lives in
+`engine/battle_renderer.py::start_weapon_splash`. The 22 weapons each have
+a unique `image` already, so the splash is varied out of the box; no
+`image2` keys are wired and bulk-promoting modern gun sprites for `image2`
+was rejected as visually anachronistic for this art style.
 
-1. **Fire-cue splash overlay.** When any weapon resolves, briefly show a large
-   centered animation of that weapon's icon — slide-in + scale + fade
-   (~400ms), centered over the active grid panel, above the tile VFX. Driven
-   by `Item.image` (or a new `image_splash` field if we want a separate
-   high-res sprite). Renderer-only (`engine/battle_renderer.py`), no engine
-   touch. Feels great as feedback for big shots; turns weapon icons into the
-   star of the moment instead of a tiny inventory thumbnail.
-2. **Guns on ships.** Either decorate placed ships with a small gun sprite
-   per segment, or swap out the ship sprite entirely for a "ship + mounted
-   weapon" composite when a strong weapon is equipped. Cheaper variant: only
-   show the gun overlay on the segment that fires this turn. Needs a per-ship
-   anchor offset, otherwise ~free.
+### Use the gun-sprite pool (`Assets-Named/`, 41 files) — when a fitting feature exists
 
-Either feature is decoupled from the MP / Action refactor — schedule after
-Phase 1 visual redesign lands so the splash animation can use the new theme
-and panel chrome.
+The gun pool doesn't fit *centered screen-space* uses (clashes with the
+fantasy/PoE icon style of existing weapon art). It fits *spatial* uses
+where a gun naturally lives ON or NEAR a ship. Candidate features, in
+ascending scope:
+
+1. **Muzzle-flash overlay near firing ship.** When a ship fires, briefly
+   show a small (~32–48px) gun sprite at the firing ship's bow/midpoint
+   for ~250ms. Picked per-weapon via a new `Item.muzzle_sprite` key (or
+   `image2`, repurposed). Reuses existing `Effect` system at the firing
+   ship's position. Cheap.
+2. **Mounted-weapon overlay on placed ships.** Permanent small gun sprite
+   on the ship when a strong weapon is equipped (or always-on per ship
+   class). Needs a per-ship anchor offset, otherwise ~free.
+3. **Animated projectile from firing ship → target tile.** New
+   feature — projectile-animation system, source/target geometry, frame
+   sequence. Bigger lift; only worth it if the muzzle-flash above feels
+   thin. Risk: looks ridiculous if the projectile sprite doesn't match
+   the weapon (a meteor shouldn't be fired from an AK74 muzzle).
+
+All three are renderer-only and decoupled from the MP/Action refactor.
+Promote `Assets-Named/*.png` into `assets/items/weapon_gun_<name>.png`
+when implementing — the renderer's auto-loader picks them up.
