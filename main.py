@@ -29,6 +29,10 @@ from engine.items import (
 )
 from engine import data_loader
 from engine.audio import load_all_audio
+from engine.handlers import (
+    HandlerContext, make_on_shot, make_on_chest,
+    make_on_battle_over, make_on_misses_cleared,
+)
 from entities.components import Player, Fleet, Name, IsNPC
 
 
@@ -187,11 +191,6 @@ def _reset_battle_state(player_id: int, npc_id: int, difficulty: str) -> BattleR
         ai_state=AIState(difficulty=difficulty),
         streak=_fresh_streak(player_id, npc_id),
     )
-
-
-# Weapon-effect helpers live in engine/abilities.py so engine/actions.py
-# (UseWeaponAction) can reach them without a circular import.
-from engine.abilities import dispatch as _apply_weapon  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -491,197 +490,75 @@ def main() -> None:
             return
         renderer.add_message(f"{world.get_component(npc_id, Name).name}: {line}", (200, 170, 230))
 
-    # Wire up events
-    def on_shot(event: ShotFired) -> None:
-        nonlocal currency, reward_gold
-        shooter_name = world.get_component(event.shooter_id, Name)
-        name = shooter_name.name if shooter_name else "???"
-        if event.shooter_id == player_id:
-            stats["shots"] += 1
-            if event.hit:
-                stats["hits"] += 1
-            if event.sunk_ship:
-                stats["sunk"] += 1
-        # The weapon-fire sound is played once at the firing site (using
-        # selected_weapon.sound). on_shot fires once per resolved tile, so we
-        # only layer the splash/explosion impact here — not another fire boom.
-        which = "top" if event.shooter_id == player_id else "bottom"
-        # Player shots get an animated projectile (~320ms) that needs to
-        # *land* before the impact VFX fires. NPC shots have only an
-        # informational badge, so resolve immediately.
-        is_player_shot = event.shooter_id == player_id
-        vfx_delay = 280 if is_player_shot else 0
-        sfx_delay_lo, sfx_delay_hi = (300, 340) if is_player_shot else (100, 150)
-        shooter_streak = streak.setdefault(
-            event.shooter_id, {"miss_since_sink": 0, "mult": 1.0},
-        )
-
-        if event.hit:
-            msg = f"{name} hits at {chr(65 + event.x)}{event.y + 1}!"
-            audio.play_delayed(random.choice(HIT_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi))
-            renderer.spawn_effect("explosion", event.x, event.y, which, 500, delay_ms=vfx_delay)
-            if event.sunk_ship:
-                msg += f" {event.sunk_ship} SUNK!"
-                audio.play("ship_sunk")
-                renderer.spawn_effect("ship_sinking", event.x, event.y, which, 900, delay_ms=vfx_delay)
-
-                # Clean-sink streak: no missed shots since the last sink
-                # means this one was "consecutive without missing" — add
-                # +0.2 to the gold multiplier. A miss resets it to 1.0.
-                is_clean = shooter_streak["miss_since_sink"] == 0
-                if is_clean:
-                    shooter_streak["mult"] += 0.2
-                else:
-                    shooter_streak["mult"] = 1.0
-                shooter_streak["miss_since_sink"] = 0
-
-                # Award gold to player on sink (multiplier applies here).
-                if event.shooter_id == player_id:
-                    audio.play("gold_collect")
-                    for ship in npc_fleet.grid.ships:
-                        if ship.name == event.sunk_ship:
-                            base_gold = GOLD_PER_SINK.get(ship.length, 15)
-                            mult = shooter_streak["mult"]
-                            gold = int(round(base_gold * mult))
-                            currency.gold += gold
-                            reward_gold += gold
-                            if is_clean and mult > 1.0:
-                                renderer.add_message(
-                                    f"Clean sink! +{gold} gold (x{mult:.1f})",
-                                    (255, 215, 0),
-                                )
-                            else:
-                                renderer.add_message(f"+{gold} gold!", (255, 215, 0))
-                            break
-                elif is_clean and shooter_streak["mult"] > 1.0:
-                    # NPC got a clean sink — flavor line so the player feels it.
-                    renderer.add_message(
-                        f"Enemy clean sink! (x{shooter_streak['mult']:.1f})",
-                        (230, 110, 110),
-                    )
-            renderer.add_message(msg, (255, 80, 60))
-            # NPC taunts — only on a chance, to avoid spam
-            if random.random() < 0.35:
-                if event.shooter_id == npc_id:
-                    npc_say("sunk" if event.sunk_ship else "hit")
-                elif event.shooter_id == player_id:
-                    npc_say("player_sunk" if event.sunk_ship else "player_hit")
-        else:
-            audio.play_delayed(random.choice(MISS_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi))
-            renderer.spawn_effect("splash", event.x, event.y, which, 350, delay_ms=vfx_delay)
-            renderer.add_message(f"{name} misses at {chr(65 + event.x)}{event.y + 1}.", (150, 150, 170))
-            shooter_streak["miss_since_sink"] += 1
-            shooter_streak["mult"] = 1.0
-            if random.random() < 0.20:
-                if event.shooter_id == npc_id:
-                    npc_say("miss")
-                elif event.shooter_id == player_id:
-                    npc_say("player_miss")
-
-    def on_chest(event: ChestRevealed) -> None:
+    # Shared bus subscribers — solo and MP both register from this set
+    # (engine/handlers.py). Anything mode-specific (NPC chest loot,
+    # NPC-actor MissesCleared fade, battle-over flag mutation) gets
+    # plumbed through callbacks below or registered as a separate listener.
+    def _bump_reward_gold(amt: int) -> None:
         nonlocal reward_gold
-        audio.play("chest_reveal")
-        which = "top" if event.shooter_id == player_id else "bottom"
-        renderer.spawn_effect("chest_open", event.x, event.y, which, 700)
+        reward_gold += amt
 
-        if event.shooter_id != player_id:
-            # NPC reveals: only item loot is meaningful (no NPC currency).
-            # Gold/dice rolls fall through to a flavor message so the player
-            # still gets feedback that the NPC "found something".
-            npc_inv = world.get_resource("npc_inventory")
-            loot = roll_chest_loot()
-            kind = loot.get("type", "empty")
-            if kind == "item" and npc_inv is not None and npc_inv.has_empty_slot():
-                npc_inv.add_item(loot["item"])
-                renderer.add_message(
-                    f"Enemy looted: {loot['item'].name}!", (200, 100, 100),
-                )
-            elif kind == "item":
-                renderer.add_message(
-                    "Enemy found a chest but couldn't carry the loot.",
-                    (150, 150, 170),
-                )
-            else:
-                renderer.add_message("Enemy found a hidden chest...", (150, 150, 170))
-            return
-
-        # Capture whether the player had an empty slot BEFORE revealing.
-        # This enforces the design rule: you must already have space to pick up.
-        had_slot = inventory.has_empty_slot()
-        loot = roll_chest_loot()
-        kind = loot.get("type", "empty")
-
-        if kind == "gold":
-            amt = loot["amount"]
-            currency.gold += amt
-            reward_gold += amt
-            audio.play("gold_collect")
-            renderer.add_message(f"Chest! +{amt} gold", (255, 215, 0))
-        elif kind == "dice":
-            amt = loot["amount"]
-            currency.liars_dice += amt
-            audio.play("chest_open")
-            renderer.add_message(f"Chest! +{amt} liar's dice", (255, 215, 0))
-        elif kind == "item":
-            item = loot["item"]
-            if had_slot and inventory.add_item(item):
-                audio.play("chest_open")
-                renderer.add_message(
-                    f"Chest! Found: {item.name} ({item.rarity.value})", item.color,
-                )
-            else:
-                renderer.add_message(
-                    f"Chest held {item.name} but no empty slot — lost!", (200, 150, 50),
-                )
-        else:
-            renderer.add_message("Chest was empty...", (150, 150, 170))
-
-    def on_battle_over(event: BattleOver) -> None:
+    def _set_battle_over(won: bool) -> None:
         nonlocal battle_over, player_won
         battle_over = True
-        player_won = (event.winner_id == player_id)
-        if player_won:
-            audio.play("victory")
-            audio.play_music("assets/music/victory.ogg", loops=0)
-            npc_say("defeat")
+        player_won = won
+
+    handler_ctx = HandlerContext(
+        renderer=renderer,
+        audio=audio,
+        world=world,
+        local_id=player_id,
+        streak=streak,
+        stats=stats,
+        on_gold_earned=_bump_reward_gold,
+        on_taunt=npc_say,
+        gold_per_sink=lambda length: GOLD_PER_SINK.get(length, 15),
+        on_battle_over=_set_battle_over,
+    )
+
+    def on_npc_chest(event: ChestRevealed) -> None:
+        """Solo-only NPC chest-reveal loot. The shared `on_chest` handler
+        does the SFX + animation + (when local-shooter) loot roll; this
+        listener covers the case the shared module deliberately leaves
+        out — opponent-shooter loot rolling for the NPC's inventory."""
+        if event.shooter_id == player_id:
+            return  # shared handler covered this
+        npc_inv = world.get_resource("npc_inventory")
+        loot = roll_chest_loot()
+        kind = loot.get("type", "empty")
+        if kind == "item" and npc_inv is not None and npc_inv.has_empty_slot():
+            npc_inv.add_item(loot["item"])
+            renderer.add_message(
+                f"Enemy looted: {loot['item'].name}!", (200, 100, 100),
+            )
+        elif kind == "item":
+            renderer.add_message(
+                "Enemy found a chest but couldn't carry the loot.",
+                (150, 150, 170),
+            )
         else:
-            audio.play("defeat")
-            audio.play_music("assets/music/defeat.ogg", loops=0)
-            npc_say("victory")
+            renderer.add_message("Enemy found a hidden chest...", (150, 150, 170))
 
-    def on_misses_cleared(event: MissesCleared) -> None:
-        """Movement/repair clears-misses rule — drive the renderer fade,
-        SFX, and a battle-log line so the player can actually tell that
-        the opponent did something. The fade alone is intentionally
-        subtle, so the message is what answers "wait, what just changed?"
-        when the NPC repositions or repairs.
-
-        Player as actor → fade misses on the bottom (own) panel.
-        NPC as actor → the player's tracking grid is what changed, so fade
-        misses on the top panel.
-        """
-        if not event.tiles:
+    def on_npc_misses_cleared(event: MissesCleared) -> None:
+        """NPC-actor MissesCleared — fades the player's tracking panel
+        + logs the "Enemy repositioned" line. Shared handler only fires
+        on local-actor case, so this listener picks up the other side."""
+        if event.entity_id != npc_id or not event.tiles:
             return
         n = len(event.tiles)
-        if event.entity_id == player_id:
-            renderer.start_miss_fade("own", list(event.tiles))
-            audio.play("whoosh")
-            renderer.add_message(
-                f"Fleet repositioned — {n} miss mark{'s' if n != 1 else ''} cleared.",
-                (90, 200, 230),
-            )
-        elif event.entity_id == npc_id:
-            renderer.start_miss_fade("tracking", list(event.tiles))
-            audio.play("whoosh")
-            renderer.add_message(
-                f"Enemy repositioned! {n} of your tracking mark{'s' if n != 1 else ''} erased.",
-                (240, 130, 90),
-            )
+        renderer.start_miss_fade("tracking", list(event.tiles))
+        audio.play("whoosh")
+        renderer.add_message(
+            f"Enemy repositioned! {n} of your tracking mark{'s' if n != 1 else ''} erased.",
+            (240, 130, 90),
+        )
 
-    bus.on(ShotFired, on_shot)
-    bus.on(ChestRevealed, on_chest)
-    bus.on(BattleOver, on_battle_over)
-    bus.on(MissesCleared, on_misses_cleared)
+    bus.on(ShotFired, make_on_shot(handler_ctx))
+    bus.on(ChestRevealed, make_on_chest(handler_ctx))
+    bus.on(ChestRevealed, on_npc_chest)
+    bus.on(BattleOver, make_on_battle_over(handler_ctx))
+    bus.on(MissesCleared, make_on_misses_cleared(handler_ctx))
+    bus.on(MissesCleared, on_npc_misses_cleared)
 
     from engine.audio import MUSIC_END_EVENT
 
@@ -1093,10 +970,27 @@ def main() -> None:
                     reward_gold = rb.reward_gold
                     stats = rb.stats
                     streak = rb.streak
-                    bus.on(ShotFired, on_shot)
-                    bus.on(ChestRevealed, on_chest)
-                    bus.on(BattleOver, on_battle_over)
-                    bus.on(MissesCleared, on_misses_cleared)
+                    # Rebuild + re-register handlers on the fresh bus.
+                    # HandlerContext captures world/streak/stats by value,
+                    # so it can't follow the rebind from the outer scope —
+                    # build a new ctx pointing at the fresh objects.
+                    # The npc_say / _bump_reward_gold / _set_battle_over
+                    # closures use late-binding name lookups, so they
+                    # automatically pick up the new world/reward_gold/etc.
+                    handler_ctx = HandlerContext(
+                        renderer=renderer, audio=audio, world=world,
+                        local_id=player_id, streak=streak, stats=stats,
+                        on_gold_earned=_bump_reward_gold,
+                        on_taunt=npc_say,
+                        gold_per_sink=lambda length: GOLD_PER_SINK.get(length, 15),
+                        on_battle_over=_set_battle_over,
+                    )
+                    bus.on(ShotFired, make_on_shot(handler_ctx))
+                    bus.on(ChestRevealed, make_on_chest(handler_ctx))
+                    bus.on(ChestRevealed, on_npc_chest)
+                    bus.on(BattleOver, make_on_battle_over(handler_ctx))
+                    bus.on(MissesCleared, make_on_misses_cleared(handler_ctx))
+                    bus.on(MissesCleared, on_npc_misses_cleared)
 
         # ---------------------------------------------------------------
         # REWARDS — pick 1 of 3

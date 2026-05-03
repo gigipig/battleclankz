@@ -168,23 +168,24 @@ post-migration), and present (carry forward).
 
 ## Migration step checklists
 
-### Step 1 — Schema additions (no behavior change)
-- [ ] `engine/events.py`: `ShotFired` gains `length: int = 0` field
-- [ ] `engine/events.py`: new `PhaseChanged(phase: str, winner_id: int = 0)` event, registered for serialization
-- [ ] `engine/actions.py::ShootAction.execute`: populate `length=sunk_ship.length if sunk_ship else 0` on emit
-- [ ] `engine/actions.py::ShootAction.execute`: explicit `shielded=False` in non-shielded paths so `result.data["shielded"]` is always present
-- [ ] `engine/abilities.py::_fire_at_tile`: populate `length` on its ShotFired emissions
-- [ ] Smoke test: round-trip ShotFired + PhaseChanged through `event_to_dict` / `event_from_dict`
-- [ ] Solo + MP still play correctly (no behavior change expected)
+### Step 1 — Schema additions (no behavior change) ✅
+- [x] `engine/events.py`: `ShotFired` gains `length: int = 0` field
+- [x] `engine/events.py`: new `PhaseChanged(phase: str, winner_id: int = 0)` event, registered for serialization
+- [x] `engine/actions.py::ShootAction.execute`: populate `length=sunk_ship.length if sunk_ship else 0` on emit
+- [x] `engine/actions.py::ShootAction.execute`: explicit `shielded=False` in non-shielded paths so `result.data["shielded"]` is always present
+- [x] `engine/abilities.py::_fire_at_tile`: populate `length` on its ShotFired emissions
+- [x] Smoke test: round-trip ShotFired + PhaseChanged through `event_to_dict` / `event_from_dict`
+- [x] Solo + MP still play correctly (no behavior change expected)
 
-### Step 2 — Extract `engine/handlers.py`
-- [ ] New module with `HandlerContext` dataclass
-- [ ] Factory functions `make_on_shot(ctx)`, `make_on_chest(ctx)`, `make_on_battle_over(ctx)`, `make_on_misses_cleared(ctx)`
-- [ ] Solo's npc_say + reward_gold accumulator wired through `ctx.on_taunt` + `ctx.on_gold_earned` callbacks
-- [ ] `gold_per_sink` callback in ctx: solo passes `lambda length: GOLD_PER_SINK.get(length, 15)`; MP passes the same (now that length is available)
-- [ ] `main.py`: build a `HandlerContext`, register the four factories on `bus`, delete local `on_*` defs
-- [ ] `mp_battle.py`: same, but on the per-engine bus
-- [ ] Solo + MP behaviorally identical to before
+### Step 2 — Extract `engine/handlers.py` ✅
+- [x] New module with `HandlerContext` dataclass
+- [x] Factory functions `make_on_shot(ctx)`, `make_on_chest(ctx)`, `make_on_battle_over(ctx)`, `make_on_misses_cleared(ctx)`
+- [x] Solo's npc_say + reward_gold accumulator wired through `ctx.on_taunt` + `ctx.on_gold_earned` callbacks
+- [x] `gold_per_sink` callback in ctx: solo passes `lambda length: GOLD_PER_SINK.get(length, 15)`; MP uses the default (`DEFAULT_GOLD_PER_SINK`, same scaling)
+- [x] `main.py`: build a `HandlerContext`, register the four factories on `bus`, delete local `on_*` defs. Defeat-restart path also rebuilds ctx + re-registers.
+- [x] `mp_battle.py`: same, but on the per-engine bus. Opponent-actor MissesCleared still handled in `replay_remote_event` (mode-specific, gone after step 3).
+- [x] Solo + MP behaviorally identical — verified by all four smoke tests
+- [x] **Bonus**: MP now uses per-ship-length gold (Carrier 5 → 60g w/ x1.2 mult; was flat 25g). Closes one of the gap-matrix items as a side-effect.
 
 ### Step 3 — Migrate MP to Server/Client
 - [ ] `mp_battle.py`: host instantiates `Server`, builds local `Client` for itself, accepts TCP `Peer`, wraps in `TCPConnection`, attaches as second client

@@ -47,12 +47,16 @@ from engine.actions import (
 from engine.audio import load_all_audio, MUSIC_END_EVENT
 from engine.battle_renderer import BattleRenderer
 from engine.engine import Engine
+from engine.handlers import (
+    HandlerContext, make_on_shot, make_on_chest,
+    make_on_battle_over, make_on_misses_cleared,
+)
 from engine.events import (
     BattleOver, ChestRevealed, MissesCleared, ShotFired,
 )
 from engine.grid import BattleGrid, TileState, load_ship_templates
 from engine.items import (
-    Currency, Inventory, get_shop_items, load_item_catalog, roll_chest_loot,
+    Currency, Inventory, get_shop_items, load_item_catalog,
 )
 
 from entities.components import Fleet, Name, Player
@@ -67,9 +71,8 @@ from network.peer import (
 # Constants — kept in lockstep with main.py so MP feels identical to solo.
 # ---------------------------------------------------------------------------
 
-HIT_SFX_POOL = ("hit", "hit_a", "hit_boom", "hit_deep", "hit_huge", "hit_tearing")
-MISS_SFX_POOL = ("miss", "splash_a", "splash_b", "splash_c")
-GOLD_PER_MP_SINK = 25  # MP doesn't carry ship length; flat reward is fine
+# Audio pools + gold scaling moved to engine/handlers.py — both modes
+# share the constants now that ShotFired carries ship length.
 
 # Stored once by run_multiplayer so the inner loops can advance the battle
 # playlist on MUSIC_END_EVENT without threading the audio manager through
@@ -165,169 +168,48 @@ def _reset_round(engine: Engine, local_id: int, opponent_id: int) -> None:
 
 def _wire_subscribers(engine: Engine, renderer: BattleRenderer, audio,
                       local_id: int, opponent_id: int, state: dict):
-    """Subscribe handlers to the local engine's bus, and return a
+    """Subscribe shared handlers to this peer's engine bus, and return a
     `replay_remote_event(event)` callable for the wire-receive path.
 
-    `state` carries the per-round mutables the loops need: ``battle_over``,
-    ``i_won``, ``stats``, ``streak``. Using a dict keeps the closure
-    surface flat instead of nesting yet more layers of nonlocal vars.
+    `state` carries the per-round mutables the shared handlers update in
+    place via the HandlerContext (``streak``, ``stats``, ``battle_over``,
+    ``i_won``). Mode-specific extras stay here:
 
-    The returned `replay_remote_event` closes over `renderer`/`audio` so
-    opponent-side events arriving over the wire can mutate local-only
-    state (tracking grid, fade animation, log line) before firing on the
-    bus. We can't do this in a generic bus subscriber because some
-    MissesCleared cases (the local mirror emission) share `entity_id`
-    with the local-actor case and would double-clear our tracking.
+      * The opponent-actor case of ``MissesCleared`` is handled inside
+        ``replay_remote_event`` (not the bus handler) because in the
+        symmetric peer model the action ran on the peer — we have to
+        clear our tracking grid by hand before firing the local bus.
+        After the server-auth migration this code path goes away.
+
+    `replay_remote_event` closes over `renderer`/`audio` so wire-arrived
+    events can drive the same fade/whoosh feedback as a locally-applied
+    action without exposing handler internals to the wire layer.
     """
     streak: dict = state.setdefault("streak", {})
     streak.setdefault(local_id, {"miss_since_sink": 0, "mult": 1.0})
     streak.setdefault(opponent_id, {"miss_since_sink": 0, "mult": 1.0})
-    currency = engine.world.get_component(local_id, Currency)
-    inventory = engine.world.get_component(local_id, Inventory)
+    stats: dict = state.setdefault("stats", {"shots": 0, "hits": 0, "sunk": 0})
 
-    def on_shot(event: ShotFired) -> None:
-        coord = f"{chr(65 + event.x)}{event.y + 1}"
-        which = "top" if event.shooter_id == local_id else "bottom"
-        # Local shots get an animated projectile (~320ms) that needs to
-        # *land* before the impact VFX fires. Opponent shots only show an
-        # informational badge, so resolve immediately.
-        is_local_shot = event.shooter_id == local_id
-        vfx_delay = 280 if is_local_shot else 0
-        sfx_delay_lo, sfx_delay_hi = (300, 340) if is_local_shot else (100, 150)
-        # Show the opponent's incoming-fire indicator the moment we hear about
-        # their shot. ShotFired doesn't carry a weapon_id today (MP fires
-        # standard_shot only), so the badge falls back to the standard icon.
-        if not is_local_shot:
-            renderer.start_enemy_shot_indicator(None)
-        sk = streak.setdefault(
-            event.shooter_id, {"miss_since_sink": 0, "mult": 1.0},
-        )
-
-        if event.shooter_id == local_id:
-            stats = state.setdefault(
-                "stats", {"shots": 0, "hits": 0, "sunk": 0},
-            )
-            stats["shots"] += 1
-            if event.hit:
-                stats["hits"] += 1
-            if event.sunk_ship:
-                stats["sunk"] += 1
-
-        if event.hit:
-            audio.play_delayed(
-                random.choice(HIT_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi),
-            )
-            renderer.spawn_effect("explosion", event.x, event.y, which, 500, delay_ms=vfx_delay)
-            if event.sunk_ship:
-                audio.play("ship_sunk")
-                renderer.spawn_effect(
-                    "ship_sinking", event.x, event.y, which, 900, delay_ms=vfx_delay,
-                )
-                clean = sk["miss_since_sink"] == 0
-                sk["mult"] = sk["mult"] + 0.2 if clean else 1.0
-                sk["miss_since_sink"] = 0
-                if event.shooter_id == local_id and currency is not None:
-                    gold = int(round(GOLD_PER_MP_SINK * sk["mult"]))
-                    currency.gold += gold
-                    audio.play("gold_collect")
-                    label = (
-                        f"Clean sink! +{gold} gold (x{sk['mult']:.1f})"
-                        if clean and sk["mult"] > 1.0
-                        else f"+{gold} gold!"
-                    )
-                    renderer.add_message(label, (255, 215, 0))
-                msg = (
-                    f"You sink {event.sunk_ship} at {coord}!"
-                    if event.shooter_id == local_id
-                    else f"{event.sunk_ship} SUNK at {coord}!"
-                )
-            else:
-                msg = (
-                    f"You hit at {coord}!"
-                    if event.shooter_id == local_id
-                    else f"Hit on your fleet at {coord}."
-                )
-            color = (255, 80, 60) if event.shooter_id == local_id else (230, 90, 90)
-            renderer.add_message(msg, color)
-        else:
-            audio.play_delayed(
-                random.choice(MISS_SFX_POOL), random.randint(sfx_delay_lo, sfx_delay_hi),
-            )
-            renderer.spawn_effect("splash", event.x, event.y, which, 350, delay_ms=vfx_delay)
-            who = "You" if event.shooter_id == local_id else "Opponent"
-            renderer.add_message(
-                f"{who} miss at {coord}.", (150, 150, 170),
-            )
-            sk["miss_since_sink"] += 1
-            sk["mult"] = 1.0
-
-    def on_chest(event: ChestRevealed) -> None:
-        audio.play("chest_reveal")
-        which = "top" if event.shooter_id == local_id else "bottom"
-        renderer.spawn_effect("chest_open", event.x, event.y, which, 700)
-        # Loot accrues to whoever shot at the chest. The owner of the
-        # grid (target side) sees the SFX/animation but no inventory
-        # change. Both sides locally roll loot only when they're the
-        # shooter, so the opponent can't pad your inventory.
-        if event.shooter_id != local_id or currency is None or inventory is None:
-            return
-        loot = roll_chest_loot()
-        kind = loot.get("type", "empty")
-        if kind == "gold":
-            amt = loot["amount"]
-            currency.gold += amt
-            audio.play("gold_collect")
-            renderer.add_message(f"Chest! +{amt} gold", (255, 215, 0))
-        elif kind == "dice":
-            amt = loot["amount"]
-            currency.liars_dice += amt
-            audio.play("chest_open")
-            renderer.add_message(f"Chest! +{amt} liar's dice", (255, 215, 0))
-        elif kind == "item":
-            item = loot["item"]
-            if inventory.add_item(item):
-                audio.play("chest_open")
-                renderer.add_message(
-                    f"Chest! Found: {item.name} ({item.rarity.value})",
-                    item.color,
-                )
-            else:
-                renderer.add_message(
-                    f"Chest held {item.name} but no empty slot — lost!",
-                    (200, 150, 50),
-                )
-        else:
-            renderer.add_message("Chest was empty...", (150, 150, 170))
-
-    def on_battle_over(event: BattleOver) -> None:
+    def _set_battle_over(won: bool) -> None:
         state["battle_over"] = True
-        state["i_won"] = (event.winner_id == local_id)
-        if state["i_won"]:
-            audio.play("victory")
-            audio.play_music("assets/music/victory.ogg", loops=0)
-        else:
-            audio.play("defeat")
-            audio.play_music("assets/music/defeat.ogg", loops=0)
+        state["i_won"] = won
 
-    def on_misses_cleared(event: MissesCleared) -> None:
-        # Only react to the actor=local case here. Opponent-actor
-        # MissesCleared events arrive over the wire and are handled in
-        # ``_replay_remote_event`` so we can mutate the local tracking
-        # grid (the action ran on the peer's side, not ours).
-        if event.entity_id != local_id or not event.tiles:
-            return
-        n = len(event.tiles)
-        renderer.start_miss_fade("own", list(event.tiles))
-        audio.play("whoosh")
-        renderer.add_message(
-            f"Fleet repositioned — {n} miss mark{'s' if n != 1 else ''} cleared.",
-            (90, 200, 230),
-        )
-
-    engine.bus.on(ShotFired, on_shot)
-    engine.bus.on(ChestRevealed, on_chest)
-    engine.bus.on(BattleOver, on_battle_over)
-    engine.bus.on(MissesCleared, on_misses_cleared)
+    handler_ctx = HandlerContext(
+        renderer=renderer,
+        audio=audio,
+        world=engine.world,
+        local_id=local_id,
+        streak=streak,
+        stats=stats,
+        on_battle_over=_set_battle_over,
+        # MP doesn't accumulate per-battle reward gold today (no game-
+        # over stats screen); pass None. NPC dialogue (on_taunt) is
+        # solo-only — opponents are humans here.
+    )
+    engine.bus.on(ShotFired, make_on_shot(handler_ctx))
+    engine.bus.on(ChestRevealed, make_on_chest(handler_ctx))
+    engine.bus.on(BattleOver, make_on_battle_over(handler_ctx))
+    engine.bus.on(MissesCleared, make_on_misses_cleared(handler_ctx))
 
     def replay_remote_event(event) -> None:
         """Apply local-side mutations for a wire-received event, then fire
