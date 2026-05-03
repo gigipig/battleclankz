@@ -495,7 +495,6 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
     state["i_won"] = False
 
     awaiting_result = False
-    pending_shot: Optional[tuple[int, int]] = None
     enemy_ships_left = sum(1 for _ in templates)
     # Inventory selection — None means "standard shot." Mirrors solo's
     # `selected_weapon`. Powerups apply locally; weapons / reveal-ship
@@ -592,7 +591,6 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
                 if next_turn != -1:
                     state["my_turn"] = (next_turn == local_id)
                     awaiting_result = False
-                    pending_shot = None
                 if msg:
                     color = (
                         (200, 150, 50) if not succeeded
@@ -814,7 +812,6 @@ def _run_battle(engine: Engine, renderer: BattleRenderer,
             )
             if peer.send(protocol.KIND_ACTION, action.to_dict()):
                 awaiting_result = True
-                pending_shot = (px, py)
                 renderer.add_message(
                     f"You fire at {chr(65 + px)}{py + 1}...",
                     (220, 220, 230),
