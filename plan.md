@@ -263,26 +263,31 @@ Anything risky (the MP shop sync in 3.4, the retreat-into-hit-tiles rules in 3.3
 
 ---
 
-## Phase 5 — Architecture cleanup
+## Phase 5 — Architecture: server-authoritative refactor *(active)*
 
-Mostly landed. What's left is polish — bank for later, return only when iteration on shared mechanics actually starts hurting.
+Direction set: the game is heading toward an open-ocean lobby with N players + NPCs sharing a sailing world. That demands an authoritative server. We're building toward "single-player = local server + one client; multiplayer = same server, more clients" — the Minecraft / Factorio pattern.
 
-**Done:**
-1. ~~Promote every gameplay mutation to an Action.~~ ✅ All twelve action classes shipped (`engine/actions.py`); all serialize via `to_dict`/`from_dict`.
-2. ~~Merge solo and multiplayer loops via an Engine seam.~~ Partial: `engine/engine.py` exists (`World + EventBus + apply(action) → (result, events)`); `mp_battle.py` runs on it; wire protocol unified to `KIND_ACTION`/`KIND_RESULT` (PROTOCOL_VERSION=2). Audio + shop now work in MP. Solo still calls `action.execute(world, bus)` directly — byte-equivalent, so deferred until there's a reason to converge.
+**Done — foundations:**
+1. ~~Promote every gameplay mutation to an Action.~~ ✅ All twelve action classes (`engine/actions.py`) serialize via `to_dict`/`from_dict`.
+2. ~~Engine seam.~~ ✅ `engine/engine.py` (`World + EventBus + apply(action) → (result, events)`).
+3. ~~MP items + audio + shop.~~ ✅ Wire protocol KIND_ACTION/KIND_RESULT, `mp_battle.py` runs on Engine, inventory selection + powerups + shop all work.
+4. ~~Server/Client/Transport scaffolding.~~ ✅ `engine/server.py` (authoritative), `engine/client.py` (thin view), `engine/transport.py` (LocalConnection in-process, TCPConnection wrapping Peer), `engine/replay.py` (event → view-world mutation). End-to-end smoke test passes for both transports. `main.py` and `mp_battle.py` untouched — both still work on the old symmetric model.
 
-**Deferred — only do if/when needed:**
+**Next — migration sequence:**
 
-3. **Shared event-handler module.** *(Highest of the remaining; only one with real teeth.)* `on_shot`/`on_chest`/`on_battle_over`/`on_misses_cleared` are copy-pasted between `main.py` and `mp_battle.py`. They will drift the first time gold rules, streak math, or audio cues change in only one place. Extract to `engine/handlers.py`; both modes subscribe.
-4. **MP items/powerups in battle.** The Action layer already handles `UseWeaponAction(weapon_id=...)`, `ShieldAction`, `MoveShipAction`, `RepairAction` — but `mp_battle.py` only fires `standard_shot`. UI wiring (inventory selection, target prompt) is the only missing piece. Bigger gameplay impact than any of the items below.
+5. **Migrate MP onto Server/Client.** Replace the symmetric peer model: host instantiates a Server + a local Client (in-process via `make_local_pair`); the joiner instantiates a Client wrapping a `TCPConnection`. Eliminates the mirror-suppression hack, the per-side action-routing logic, and the parallel "apply + replay" code paths. The wire format changes (single source of truth: server emits events, no client-side `apply`). Bumps PROTOCOL_VERSION to 3.
 
-**Deferred — skip indefinitely unless a concrete need arises:**
+6. **Extract `engine/handlers.py`.** Lift `on_shot`/`on_chest`/`on_battle_over`/`on_misses_cleared` out of `main.py` and `mp_battle.py` into one module. Both modes subscribe their `view.bus` to the same factory functions (`make_on_shot(ctx)`, etc.). After 5 lands, the handler context is uniform — the same `HandlerContext` works in both modes. Watch out: solo's `npc_say` is a callback the context optionally wraps; clean-sink flavor lines work universally via `event.shooter_id != ctx.local_id`.
 
-5. ~~Solo onto Engine (5.2 part B).~~ Mechanical refactor with zero functional benefit until #3 is done.
-6. ~~Replace StateStack with a phase enum.~~ Pure cleanup. Skip unless overlay UI changes the constraint.
-7. ~~Centralise gold/streak behind `TileResolved`.~~ Bundle with #3 if/when extracting handlers.
-8. ~~`reset_run(...) -> RunContext` helper.~~ Pure cleanup; not blocking anything.
-9. ~~N-party server + sea lobby.~~ Big new feature. Only revisit if the product direction shifts to >2 players or persistent runs.
+7. **Migrate solo onto Server/Client.** `main.py` instantiates an in-process Server with two local Clients — one for the human, one for an AI driver that consumes opponent perception and emits actions on the NPC's behalf. Removes `main.py`'s direct `action.execute` calls; everything routes through `client.send_action`. The solo loop becomes ~30% shorter; AI parity with MP is automatic.
+
+8. **Lobby + sea map.** Headless server hosting many players. New components for `SeaPosition`, `Course`, `Heading`. Encounter detection: when two players' positions overlap, server spawns a battle session (sub-engine with its own World seeded from both players' fleets). Battle ends → results applied back to lobby state. Per-player persistence (gold, inventory survive between encounters).
+
+**Deferred — skip unless concrete need arises:**
+
+9. ~~Replace StateStack with a phase enum.~~ Pure cleanup. Solo's state machine works fine; skip unless overlay UI changes the constraint.
+10. ~~Centralise gold/streak behind `TileResolved`.~~ Bundle with #6 if/when extracting handlers.
+11. ~~`reset_run(...) -> RunContext` helper.~~ Pure cleanup; not blocking anything.
 
 ---
 
