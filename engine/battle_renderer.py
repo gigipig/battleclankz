@@ -117,16 +117,34 @@ class Effect:
         self.remaining_ms = lifetime_ms
 
 
-class WeaponSplash:
-    """Big weapon icon centered over a grid panel — fires on every shot.
-    Scales in (0..120ms), holds (120..300ms), fades + grows out (300..500ms)."""
+class WeaponShot:
+    """Player's outgoing shot — small projectile arcs from the bottom of the
+    own panel up to the clicked target tile on the enemy panel. Spatial,
+    grounded, communicates *direction* of fire."""
 
-    __slots__ = ("sprite_key", "which", "remaining_ms", "lifetime_ms")
-    LIFETIME_MS = 500
+    __slots__ = (
+        "sprite_key", "src_x", "src_y", "dst_x", "dst_y",
+        "remaining_ms", "lifetime_ms",
+    )
+    LIFETIME_MS = 320
 
-    def __init__(self, sprite_key: str, which: str) -> None:
+    def __init__(self, sprite_key: str, src: tuple[int, int], dst: tuple[int, int]) -> None:
         self.sprite_key = sprite_key
-        self.which = which  # "top" = enemy panel; "bottom" = own panel
+        self.src_x, self.src_y = src
+        self.dst_x, self.dst_y = dst
+        self.lifetime_ms = self.LIFETIME_MS
+        self.remaining_ms = self.LIFETIME_MS
+
+
+class WeaponBadge:
+    """NPC's incoming shot indicator — small icon pinned next to the NPC
+    portrait, soft fade in/out. Informational, no flying."""
+
+    __slots__ = ("sprite_key", "remaining_ms", "lifetime_ms")
+    LIFETIME_MS = 700
+
+    def __init__(self, sprite_key: str) -> None:
+        self.sprite_key = sprite_key
         self.lifetime_ms = self.LIFETIME_MS
         self.remaining_ms = self.LIFETIME_MS
 
@@ -149,7 +167,8 @@ class BattleRenderer:
         # Sprite + log state
         self._sprites: dict[str, pygame.Surface] = {}
         self._effects: list[Effect] = []
-        self._splashes: list[WeaponSplash] = []
+        self._weapon_shots: list[WeaponShot] = []
+        self._weapon_badges: list[WeaponBadge] = []
         self.messages: list[tuple[str, tuple[int, int, int]]] = []
         self.max_messages = 8  # plan: expand from 3 → 8
 
@@ -411,17 +430,10 @@ class BattleRenderer:
             return
         self._effects.append(Effect(sprite_key, col, row, which, lifetime_ms))
 
-    def start_weapon_splash(self, item, which: str) -> None:
-        """Briefly slam the weapon's icon over the target grid panel.
-
-        ``which`` is ``"top"`` (enemy panel — player firing) or ``"bottom"``
-        (own panel — enemy firing). Prefers ``item.image2`` if set so callers
-        can wire a punchier "fire-cue" sprite separate from the inventory icon;
-        falls back to ``item.image``, then to the standard-shot icon for
-        basic (no-weapon) firing.
-        """
-        # image2 is the dedicated splash art (often a gun sprite); image is the
-        # inventory icon. Fall back to weapon_standard for basic shots.
+    def _resolve_weapon_sprite(self, item) -> str | None:
+        """Pick the best loaded sprite key for an item. Prefers image2 (when
+        callers wire a dedicated launch sprite), then image, then a generic
+        fallback. Returns None if nothing matches."""
         candidates: list[str] = []
         if item is not None:
             for attr in ("image2", "image"):
@@ -430,12 +442,36 @@ class BattleRenderer:
                     candidates.append(key)
         candidates.append("weapon_standard")
         for key in candidates:
-            if f"{key}_lg" in self._sprites:
-                self._splashes.append(WeaponSplash(f"{key}_lg", which))
-                return
             if key in self._sprites:
-                self._splashes.append(WeaponSplash(key, which))
-                return
+                return key
+        return None
+
+    def start_player_shot(self, item, target_col: int, target_row: int) -> None:
+        """Player just fired at (col, row) on the enemy grid. Animate a small
+        weapon-icon projectile from the bottom of our own grid (target column)
+        up to the clicked enemy tile — communicates direction of fire without
+        dominating the screen."""
+        key = self._resolve_weapon_sprite(item)
+        if key is None:
+            return
+        cs = self.layout.cell_size
+        own_x, own_y = self.layout.own_origin
+        enemy_x, enemy_y = self.layout.enemy_origin
+        col = max(0, min(GRID_SIZE - 1, int(target_col)))
+        row = max(0, min(GRID_SIZE - 1, int(target_row)))
+        # Source: bottom of own grid in the target column (front-line of "our
+        # waters"); dst: target tile center on enemy grid.
+        src = (own_x + col * cs + cs // 2, own_y + (GRID_SIZE - 1) * cs + cs // 2)
+        dst = (enemy_x + col * cs + cs // 2, enemy_y + row * cs + cs // 2)
+        self._weapon_shots.append(WeaponShot(key, src, dst))
+
+    def start_enemy_shot_indicator(self, item) -> None:
+        """Enemy just fired. Surface a small weapon-icon badge next to the
+        NPC portrait — informational only, no flying overlay."""
+        key = self._resolve_weapon_sprite(item)
+        if key is None:
+            return
+        self._weapon_badges.append(WeaponBadge(key))
 
     def start_miss_fade(
         self,
@@ -1355,47 +1391,74 @@ class BattleRenderer:
                 if rem - dt > 0
             }
 
-        # Weapon-fire splashes — drawn last so they sit on top of tile VFX.
-        if self._splashes:
-            self._draw_and_tick_splashes(screen, dt)
+        # Player projectiles (flying weapon icon, own panel → target tile)
+        # and enemy shot badges (small icon by NPC portrait). Drawn last so
+        # they sit on top of grid + tile VFX.
+        if self._weapon_shots:
+            self._draw_and_tick_shots(screen, dt)
+        if self._weapon_badges:
+            self._draw_and_tick_badges(screen, dt)
 
-    def _draw_and_tick_splashes(self, screen: pygame.Surface, dt: int) -> None:
-        alive: list[WeaponSplash] = []
-        for sp in self._splashes:
-            sprite = self._sprites.get(sp.sprite_key)
+    def _draw_and_tick_shots(self, screen: pygame.Surface, dt: int) -> None:
+        alive: list[WeaponShot] = []
+        size = max(20, int(self.layout.cell_size * 1.1))
+        for sh in self._weapon_shots:
+            sprite = self._sprites.get(sh.sprite_key)
             if sprite is None:
                 continue
-            panel = self.layout.enemy_panel if sp.which == "top" else self.layout.own_panel
-            # Target ~55% of the smaller panel dimension so the splash reads
-            # big without occluding more than half the grid.
-            target_px = int(min(panel.width, panel.height) * 0.55)
-            t = 1.0 - max(0.0, sp.remaining_ms / sp.lifetime_ms)  # 0 → 1 over lifetime
-            if t < 0.24:
-                # 0..120ms: scale-in 0.3 → 1.0, alpha 0 → 255
-                k = t / 0.24
-                scale = 0.3 + 0.7 * k
-                alpha = int(255 * k)
-            elif t < 0.60:
-                # 120..300ms: hold full size + opacity
-                scale = 1.0
+            t = 1.0 - max(0.0, sh.remaining_ms / sh.lifetime_ms)  # 0 → 1
+            # ease-out for the travel: t' = 1 - (1-t)^2 — feels like the
+            # projectile decelerates slightly into the target.
+            tp = 1.0 - (1.0 - t) * (1.0 - t)
+            x = sh.src_x + (sh.dst_x - sh.src_x) * tp
+            y = sh.src_y + (sh.dst_y - sh.src_y) * tp
+            # Subtle vertical arc — apex at midpoint, ~1 cell of lift.
+            arc = -self.layout.cell_size * 0.6 * (4 * tp * (1 - tp))
+            y += arc
+            try:
+                scaled = pygame.transform.smoothscale(sprite, (size, size))
+            except (pygame.error, ValueError):
+                scaled = pygame.transform.scale(sprite, (size, size))
+            # Brief fade-in at start, full opacity after; no fade-out — the
+            # tile-VFX explosion takes over visually at the destination.
+            alpha = int(255 * min(1.0, tp / 0.20)) if tp < 0.20 else 255
+            scaled.set_alpha(max(0, min(255, alpha)))
+            rect = scaled.get_rect(center=(int(x), int(y)))
+            screen.blit(scaled, rect.topleft)
+            sh.remaining_ms -= dt
+            if sh.remaining_ms > 0:
+                alive.append(sh)
+        self._weapon_shots = alive
+
+    def _draw_and_tick_badges(self, screen: pygame.Surface, dt: int) -> None:
+        alive: list[WeaponBadge] = []
+        npc_panel = self.layout.npc_panel
+        size = 36
+        for bd in self._weapon_badges:
+            sprite = self._sprites.get(bd.sprite_key)
+            if sprite is None:
+                continue
+            t = 1.0 - max(0.0, bd.remaining_ms / bd.lifetime_ms)  # 0 → 1
+            # Ease in (0..15%), hold (15..70%), ease out (70..100%).
+            if t < 0.15:
+                alpha = int(255 * (t / 0.15))
+            elif t < 0.70:
                 alpha = 255
             else:
-                # 300..500ms: gentle grow 1.0 → 1.15, fade 255 → 0
-                k = (t - 0.60) / 0.40
-                scale = 1.0 + 0.15 * k
-                alpha = int(255 * (1.0 - k))
-            size = max(1, int(target_px * scale))
+                alpha = int(255 * (1.0 - (t - 0.70) / 0.30))
             try:
                 scaled = pygame.transform.smoothscale(sprite, (size, size))
             except (pygame.error, ValueError):
                 scaled = pygame.transform.scale(sprite, (size, size))
             scaled.set_alpha(max(0, min(255, alpha)))
-            rect = scaled.get_rect(center=panel.center)
+            # Pin to top-right of the NPC portrait panel, slightly inset.
+            rect = scaled.get_rect()
+            rect.topright = (npc_panel.right - 8, npc_panel.top + 8)
             screen.blit(scaled, rect.topleft)
-            sp.remaining_ms -= dt
-            if sp.remaining_ms > 0:
-                alive.append(sp)
-        self._splashes = alive
+            bd.remaining_ms -= dt
+            if bd.remaining_ms > 0:
+                alive.append(bd)
+        self._weapon_badges = alive
 
     # ------------------------------------------------------------------
     # Placement screen
