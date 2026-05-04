@@ -104,6 +104,44 @@ class Server:
                 # Other kinds (chat, ping, ...) added here as needed.
 
     # ------------------------------------------------------------------
+    # Server-side actors (AI / NPC drivers)
+    # ------------------------------------------------------------------
+
+    def apply_as(self, entity_id: int, action: Action):
+        """Apply an action on behalf of a server-side actor (no client
+        connection needed).
+
+        Used for NPC bots in solo and lobby modes — the AI runs in the
+        same process as the server, so wire-serialization through a
+        connection is wasteful. Same downstream behaviour as
+        ``_handle_action``: broadcasts events to all clients, emits
+        TurnChanged for combat actions, runs ready-tally for signals.
+
+        Returns the ``ActionResult`` so the caller (typically an
+        AIDriver) can decide what to do next without going through ack
+        routing.
+        """
+        if action.entity_id != entity_id:
+            from engine.actions import ActionResult, ResultType
+            return ActionResult(
+                ResultType.FAILURE,
+                f"apply_as: entity_id {entity_id} can't act as {action.entity_id}",
+            )
+        self._last_action_sender = entity_id
+        result, events = self.engine.apply(action)
+        for event in events:
+            self._broadcast_event(event)
+        if (result.succeeded
+                and isinstance(action, (ShootAction, UseWeaponAction))):
+            extra = bool(result.data.get("extra_turn", False))
+            target_id = getattr(action, "target_id", action.entity_id)
+            next_id = action.entity_id if extra else target_id
+            self._broadcast_event(TurnChanged(next_entity_id=next_id))
+        if isinstance(action, SignalReadyAction) and result.succeeded:
+            self._tally_ready(result.data.get("phase", ""))
+        return result
+
+    # ------------------------------------------------------------------
     # Action dispatch
     # ------------------------------------------------------------------
 
