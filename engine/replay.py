@@ -68,6 +68,11 @@ def _replay_ship_placed(world: World, event: ShipPlaced) -> None:
         if ship.ship_id == event.ship_id:
             return
     fleet.grid.place_ship(template, event.x, event.y, event.horizontal)
+    # Mirror PlaceShipAction's ships_placed flip when the fleet
+    # reaches the full ship count. Solo's PLACEMENT → PLAYING
+    # transition gates on this flag.
+    if len(fleet.grid.ships) == len(templates):
+        fleet.ships_placed = True
 
 
 def _replay_shot(world: World, event: ShotFired) -> None:

@@ -215,3 +215,37 @@ post-migration), and present (carry forward).
 - [ ] After all SPACE-ready in shop: `PhaseChanged(phase="placement")`
 - [ ] Liar's dice award: read `victory.dice_base` from `rewards.json` (matches solo)
 - [ ] Loss path: server emits `PhaseChanged(phase="match_over")` with winner_id; clients can re-handshake or close
+
+### Step 6 — Solo migration ✅
+
+**6a (b3abefa)** — `engine/ai_driver.py` + `Server.apply_as()`. Server-side bot for NPC entities. Subscribes to ShotFired / ChestRevealed on server bus to update AIState + roll chest loot. `Server.apply_as(entity_id, action)` is the connection-less variant of `_handle_action` (no ack), used by in-process actors.
+
+**6b** — `main.py` refactored to run on Server + Client + AIDriver:
+- [x] `setup()` now returns a `SoloSession` dataclass bundling server, client, ai_driver, renderer, states, ids
+- [x] Player Inventory + Currency moved from world resources to components on the view world's player entity (matches MP)
+- [x] Combat actions (`UseWeapon`, `Shield`, `ShieldAll`, `Move`, `Repair`, `Reveal`) route through `server.apply_as(player_id, action)` — same broadcast semantics as MP, no connection-queue latency
+- [x] `EndTurnAction` applies on `client.view.engine` (purely a "pass" signal)
+- [x] Shop actions (`Buy`, `Sell`, `RerollShop`) apply on `client.view.engine` — shopping is private state, server doesn't care
+- [x] Inline AI block replaced with `ai_driver.take_turn()` + NPC_TURN_DELAY_MS pacing
+- [x] `is_player_turn` now updated by `TurnChanged` event handler (server emits after each combat action)
+- [x] `replay.py` updated to set `fleet.ships_placed = True` when the last ship is placed (mirrors PlaceShipAction's behavior)
+- [x] Defeat-restart path: `setup(audio=audio, renderer=renderer)` rebuilds the entire SoloSession; pygame Surface preserved
+- [x] Per-round reset: rebuilds both server-side and view-side fleets + NPC profile + NPC inventory + AI state
+- [x] What's preserved: all audio cues + VFX timing (via shared engine/handlers.py); NPC dialogue (`npc_say`) via `ctx.on_taunt`; per-ship-length gold scaling via ShotFired.length; NPC chest loot rolling (via AIDriver._on_chest server-side listener); streak / clean-sink multiplier; all input handling unchanged; all renderer code unchanged
+- [x] Verified via `/tmp/solo_serverauth.py`: setup builds session, placement routes through server, AI driver fires, TurnChanged events drive turn flow correctly. All other smoke tests still pass.
+
+---
+
+## Where we are now
+
+| Phase | Status |
+|---|---|
+| 1. Schema additions | ✅ |
+| 2. Shared `engine/handlers.py` | ✅ |
+| 3. MP → Server/Client | ✅ |
+| 4. MP UI gaps (coord-buffer, END TURN, X discard, P powerup, shop music) | deferred |
+| 5. REWARDS phase in MP + dice from rewards.json + defeat reset | deferred |
+| 6. Solo → Server/Client + AIDriver | ✅ |
+| 7. Lobby + sea map | next |
+
+Both solo and MP now run on the same Server + Client architecture. Lobby work (§7) can begin without ripping anything up.

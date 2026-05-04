@@ -11,7 +11,10 @@ from dataclasses import dataclass, field
 import pygame
 
 from engine.ecs import World
-from engine.events import EventBus, ShotFired, BattleOver, ChestRevealed, MissesCleared
+from engine.events import (
+    AllShipsPlaced, BattleOver, ChestRevealed, EventBus, MissesCleared,
+    PhaseChanged, ShotFired, TurnChanged,
+)
 from engine.game_state import StateStack, State
 from engine.grid import BattleGrid, load_ship_templates
 from engine.battle_renderer import BattleRenderer
@@ -22,6 +25,8 @@ from engine.actions import (
     UseWeaponAction,
 )
 from engine.ai import AIState, ai_pick_shot, ai_update_after_shot
+from engine.ai_driver import AIDriver
+from engine.client import Client
 from engine.items import (
     load_item_catalog, Inventory, Currency, Item, INVENTORY_SIZE,
     get_weighted_random_item, get_shop_items,
@@ -33,6 +38,8 @@ from engine.handlers import (
     HandlerContext, make_on_shot, make_on_chest,
     make_on_battle_over, make_on_misses_cleared,
 )
+from engine.server import Server
+from engine.transport import make_local_pair
 from entities.components import Player, Fleet, Name, IsNPC
 
 
@@ -99,59 +106,151 @@ def create_npc(world: World, difficulty: str | None = None) -> int:
     return eid
 
 
-def setup() -> tuple[World, EventBus, BattleRenderer, StateStack, int, int]:
-    world = World()
-    bus = EventBus()
+@dataclass
+class SoloSession:
+    """Bundle of everything a solo run needs.
 
-    # Load data
+    Solo is the in-process specialisation of the server-auth model
+    (Minecraft pattern): one ``Server`` owning the authoritative world,
+    one human ``Client`` connected via ``LocalConnection``, one
+    ``AIDriver`` running the NPC entity directly on the server side.
+
+    The ``world``/``bus`` aliases point at the player's view world —
+    everything the renderer and input handlers read from. Mutations
+    happen on the server (combat) or on the view world (private state
+    like inventory + shop). Per ``mp_migration.md``, this keeps the
+    client/server split honest: shop/inventory are client-local, all
+    grid + ship + chest state is server-authoritative.
+    """
+    server: "Server"
+    client: "Client"
+    ai_driver: "AIDriver"
+    renderer: BattleRenderer
+    states: StateStack
+    player_id: int
+    npc_id: int
+    audio: object
+
+    @property
+    def world(self) -> World:
+        return self.client.view.world
+
+    @property
+    def bus(self) -> EventBus:
+        return self.client.view.bus
+
+
+def setup(audio=None, renderer=None, round_num: int = 0) -> SoloSession:
+    """Build a fresh solo session.
+
+    ``audio`` and ``renderer`` are optional so callers can preserve
+    them across defeat-resets (rebuilding pygame Surfaces every restart
+    is wasteful). When omitted, this function creates them — typical
+    on the very first call from ``main()``.
+    """
     data_loader.load_all()
     load_item_catalog()
     templates = load_ship_templates()
-    world.set_resource("ship_templates", templates)
-    world.set_resource("turn", 0)
 
-    player_id = create_player(world)
-    # Difficulty scales with the run length (turn resource), bounded to the
-    # three buckets defined in data/npcs.json.
-    round_num = world.get_resource("turn") or 0
+    if audio is None:
+        audio = load_all_audio()
+    if renderer is None:
+        renderer = BattleRenderer()
+
+    # ---- Server: holds the authoritative world ----
+    server = Server()
+    server.engine.world.set_resource("ship_templates", templates)
+    server.engine.world.set_resource("turn", round_num)
+
+    # Player + NPC entities. Order locks IDs (player=1, npc=2) the same
+    # way MP does, so cross-mode debugging stays consistent.
+    player_id = server.engine.world.create_entity()
+    npc_id = server.engine.world.create_entity()
+
+    server.engine.world.add_component(player_id, Player())
+    server.engine.world.add_component(player_id, Name(name="Player"))
+    server.engine.world.add_component(player_id, Fleet(grid=BattleGrid()))
+
+    # NPC profile from data/npcs.json — difficulty scales with run depth.
     diff_ladder = ["easy", "easy", "medium", "medium", "hard"]
     chosen_difficulty = diff_ladder[min(round_num, len(diff_ladder) - 1)]
-    npc_id = create_npc(world, difficulty=chosen_difficulty)
+    profile = data_loader.random_npc_profile(chosen_difficulty) or {}
+    npc_id_str = profile.get("id", "default")
+    npc_name = profile.get("name", "Enemy")
+    npc_diff = profile.get("difficulty", chosen_difficulty)
+    server.engine.world.add_component(npc_id, Name(name=npc_name))
+    server.engine.world.add_component(npc_id, IsNPC(
+        difficulty=npc_diff,
+        npc_id=npc_id_str,
+        personality=profile.get("personality", "balanced"),
+        traits=list(profile.get("traits", [])),
+        dialogue=dict(profile.get("dialogue", {})),
+        portrait_key=f"portrait_{npc_id_str}",
+    ))
+    server.engine.world.add_component(npc_id, Fleet(grid=BattleGrid()))
 
-    # Player gets inventory and currency
-    world.set_resource("player_inventory", Inventory())
-    world.set_resource("player_currency", Currency())
-
-    # NPC places ships randomly
-    npc_fleet = world.get_component(npc_id, Fleet)
+    # NPC fleet pre-placed (server-side authoritative).
+    npc_fleet = server.engine.world.get_component(npc_id, Fleet)
     npc_fleet.grid.place_ships_randomly(templates)
     npc_fleet.ships_placed = True
 
-    # NPC gets a small starting inventory of weapons
+    # NPC inventory — server-side state the AIDriver reads.
     npc_inv = Inventory()
     for _ in range(random.randint(1, 3)):
         npc_inv.add_item(get_weighted_random_item())
-    world.set_resource("npc_inventory", npc_inv)
+    server.engine.world.add_component(npc_id, npc_inv)
 
-    renderer = BattleRenderer()
+    # ---- Player Client (LocalConnection — in-process queues) ----
+    p_conn_server, p_conn_client = make_local_pair()
+    server.add_player(p_conn_server, player_id)
+    player_client = Client(p_conn_client, local_id=player_id)
+
+    # Player view world: same shape as MP, with Inventory + Currency
+    # as components (per-entity) so BuyAction/SellAction route through
+    # the component lookup path.
+    while player_client.view.world._next_id <= max(player_id, npc_id):
+        player_client.view.world.create_entity()
+    player_client.view.world.set_resource("ship_templates", templates)
+    player_client.view.world.set_resource("turn", round_num)
+    player_client.view.world.add_component(player_id, Player())
+    player_client.view.world.add_component(player_id, Name(name="Player"))
+    player_client.view.world.add_component(player_id, Fleet(grid=BattleGrid()))
+    player_client.view.world.add_component(player_id, Inventory())
+    player_client.view.world.add_component(player_id, Currency())
+    player_client.view.world.add_component(npc_id, Name(name=npc_name))
+    player_client.view.world.add_component(npc_id, IsNPC(
+        difficulty=npc_diff,
+        npc_id=npc_id_str,
+        personality=profile.get("personality", "balanced"),
+        traits=list(profile.get("traits", [])),
+        dialogue=dict(profile.get("dialogue", {})),
+        portrait_key=f"portrait_{npc_id_str}",
+    ))
+    player_client.view.world.add_component(npc_id, Fleet(grid=BattleGrid()))
+
+    # Audio resource — handlers + UI code expect to find it on world.
+    player_client.view.world.set_resource("audio", audio)
+
+    # ---- AI Driver (server-side bot) ----
+    ai_driver = AIDriver(
+        server, npc_id, player_id, AIState(difficulty=npc_diff),
+    )
+
     states = StateStack(State.PLACEMENT)
 
-    # Pick a random portrait for this NPC encounter (requires sprites loaded later,
-    # so init_display() wires them first — we pick again after that in main()).
-
-    # Audio
-    audio = load_all_audio()
-    world.set_resource("audio", audio)
-
-    return world, bus, renderer, states, player_id, npc_id
+    return SoloSession(
+        server=server, client=player_client, ai_driver=ai_driver,
+        renderer=renderer, states=states,
+        player_id=player_id, npc_id=npc_id, audio=audio,
+    )
 
 
-def start_battle(world: World, bus: EventBus, npc_id: int, player_id: int) -> None:
-    """Called when placement ends — spawn chests on both grids so each side
-    has loot the other can uncover. Routed through PlaceChestAction so the
-    network/AI sees the same envelope when MP shops + chests land."""
-    PlaceChestAction(entity_id=npc_id).execute(world, bus)
-    PlaceChestAction(entity_id=player_id).execute(world, bus)
+def start_battle(session: SoloSession) -> None:
+    """Called when placement ends — spawn chests on both grids
+    server-side. ChestRevealed events broadcast to the player Client
+    when a chest is shot at."""
+    session.server.engine.apply(PlaceChestAction(entity_id=session.npc_id))
+    session.server.engine.apply(PlaceChestAction(entity_id=session.player_id))
 
 
 def _fresh_streak(player_id: int, npc_id: int) -> dict:
@@ -429,8 +528,21 @@ def handle_game_over_input(renderer: BattleRenderer | None = None) -> str | None
 def main() -> None:
     pygame.init()
 
-    world, bus, renderer, states, player_id, npc_id = setup()
-    screen = renderer.init_display()
+    session = setup()
+    screen = session.renderer.init_display()
+    # Convenience aliases — session.X everywhere is verbose, but the
+    # underlying objects stay the same as before-migration so the
+    # renderer/input code reads unchanged.
+    server = session.server
+    client = session.client
+    ai_driver = session.ai_driver
+    world = session.world          # client.view.world
+    bus = session.bus              # client.view.bus
+    renderer = session.renderer
+    states = session.states
+    player_id = session.player_id
+    npc_id = session.npc_id
+    audio = session.audio
     npc_tag = world.get_component(npc_id, IsNPC)
     npc_name = world.get_component(npc_id, Name)
     renderer.new_enemy_portrait(npc_tag.portrait_key if npc_tag else None)
@@ -440,9 +552,13 @@ def main() -> None:
 
     templates = world.get_resource("ship_templates")
     player_fleet = world.get_component(player_id, Fleet)
-    npc_fleet = world.get_component(npc_id, Fleet)
-    inventory = world.get_resource("player_inventory")
-    currency = world.get_resource("player_currency")
+    # `npc_fleet` is the SERVER's NPC fleet — the player's view of the
+    # NPC fleet stays an empty placeholder (we never see opponent ships).
+    # Code that needs ship-template lookup for an opponent sink (gold
+    # awards) reads `event.length` from ShotFired now, not the fleet.
+    npc_fleet = server.engine.world.get_component(npc_id, Fleet)
+    inventory = world.get_component(player_id, Inventory)
+    currency = world.get_component(player_id, Currency)
 
     # Placement state
     selected_ship: int | None = None
@@ -560,6 +676,16 @@ def main() -> None:
     bus.on(MissesCleared, make_on_misses_cleared(handler_ctx))
     bus.on(MissesCleared, on_npc_misses_cleared)
 
+    # Server-auth turn management: server emits TurnChanged after each
+    # shoot. Update local is_player_turn + reset NPC delay timer when
+    # turn flips to the NPC.
+    def _on_turn_changed(event: TurnChanged) -> None:
+        nonlocal is_player_turn, npc_turn_timer
+        is_player_turn = (event.next_entity_id == player_id)
+        if not is_player_turn:
+            npc_turn_timer = NPC_TURN_DELAY_MS
+    bus.on(TurnChanged, _on_turn_changed)
+
     from engine.audio import MUSIC_END_EVENT
 
     while True:
@@ -570,6 +696,24 @@ def main() -> None:
         # current track finishes — pick the next random battle track.
         for _ in pygame.event.get(MUSIC_END_EVENT):
             audio.advance_battle_music()
+
+        # Server-auth tick: process any actions queued by the previous
+        # frame's input (player Client.send_action calls + AI driver
+        # apply_as), then drain inbound events on the player Client to
+        # fire bus subscribers (audio, log, VFX, turn-state updates).
+        # Solo runs both in-process so this is essentially zero latency.
+        server.tick()
+        client.tick()
+        for ack in client.take_acks():
+            # Most acks are succeeded=True; we don't need to consume
+            # weapons here because solo's per-action consumption sites
+            # (PLAYING + powerup branches below) handle it inline once
+            # they see succeeded. Failure path: surface the message so
+            # the player knows why their action was rejected.
+            if not ack.succeeded and ack.message:
+                renderer.add_message(
+                    f"Rejected: {ack.message}", (200, 80, 80),
+                )
 
         # ---------------------------------------------------------------
         # PLACEMENT
@@ -594,25 +738,39 @@ def main() -> None:
                 cancel_flag = True
 
             if place_flag and selected_ship is not None and cursor_grid is not None:
-                action = PlaceShipAction(
+                # Send through the Client; the server applies, broadcasts
+                # ShipPlaced (privacy-filtered to placer), and replay.py
+                # mutates the view fleet. AllShipsPlaced fires when both
+                # fleets are placed — which is "now" since the NPC's
+                # fleet is pre-placed at setup. The transition gates on
+                # ships_placed in the view to avoid jumping to battle
+                # before the replay caught up.
+                client.send_action(PlaceShipAction(
                     entity_id=player_id,
                     ship_index=selected_ship,
                     x=cursor_grid[0],
                     y=cursor_grid[1],
                     horizontal=horizontal,
+                ))
+                renderer.add_message(
+                    f"Placing {templates[selected_ship].name}...",
+                    (50, 200, 100),
                 )
-                action_result = action.execute(world, bus)
-                if action_result.succeeded:
-                    renderer.add_message(f"Placed {templates[selected_ship].name}", (50, 200, 100))
-                    selected_ship = None
-                    if player_fleet.ships_placed:
-                        start_battle(world, bus, npc_id, player_id)
-                        states.replace(State.PLAYING)
-                        audio.play_battle_music()
-                        renderer.add_message("All ships placed! Battle begins!", (255, 255, 100))
-                        npc_say("intro")
-                else:
-                    renderer.add_message(action_result.message, (200, 50, 50))
+                selected_ship = None
+
+            # Drain server + client again so any ship just sent gets
+            # placed in the view this frame (eliminates the one-frame
+            # blank-cursor flicker after a click).
+            server.tick()
+            client.tick()
+            client.take_acks()
+
+            if player_fleet.ships_placed and states.current == State.PLACEMENT:
+                start_battle(session)
+                states.replace(State.PLAYING)
+                audio.play_battle_music()
+                renderer.add_message("All ships placed! Battle begins!", (255, 255, 100))
+                npc_say("intro")
 
             # Auto-select next unplaced ship (but not on the frame we just cancelled).
             if selected_ship is None and not cancel_flag:
@@ -654,7 +812,13 @@ def main() -> None:
                         )
                         coord_buffer = ""  # let next press actually forfeit
                     else:
-                        ar = EndTurnAction(entity_id=player_id).execute(world, bus)
+                        # EndTurnAction is purely a "pass" signal; doesn't
+                        # mutate world state. Apply on view to log it,
+                        # then manually flip turn (no TurnChanged event
+                        # since EndTurn isn't a Shoot/UseWeapon).
+                        ar, _ = client.view.engine.apply(
+                            EndTurnAction(entity_id=player_id),
+                        )
                         renderer.add_message(ar.message, (200, 180, 80))
                         is_player_turn = False
                         npc_turn_timer = NPC_TURN_DELAY_MS
@@ -751,7 +915,12 @@ def main() -> None:
                         )
                         sfx = "item_pickup"
                     if action is not None:
-                        ar = action.execute(world, bus)
+                        # Server-auth: shield/move/repair mutate the
+                        # actor's grid (server's authoritative copy).
+                        # apply_as broadcasts events (incl. MissesCleared
+                        # from move/repair) to the player Client, where
+                        # replay.py + bus handlers update the view + UI.
+                        ar = server.apply_as(player_id, action)
                         renderer.add_message(ar.message, (200, 180, 80))
                         if ar.succeeded:
                             if sfx:
@@ -771,10 +940,10 @@ def main() -> None:
                 if (shot is not None and selected_weapon is not None
                         and not selected_weapon.is_weapon
                         and selected_weapon.effect == "reveal_ship"):
-                    ar = RevealShipAction(
+                    ar = server.apply_as(player_id, RevealShipAction(
                         entity_id=player_id, target_id=npc_id,
                         x=shot[0], y=shot[1],
-                    ).execute(world, bus)
+                    ))
                     renderer.add_message(ar.message, (200, 180, 80))
                     audio.play("shop_reroll")
                     inventory.consume(selected_weapon)
@@ -802,10 +971,17 @@ def main() -> None:
                     else:
                         audio.play("cannon")
                     renderer.start_player_shot(selected_weapon, shot[0], shot[1])
-                    result = UseWeaponAction(
-                        entity_id=player_id, target_id=npc_id,
-                        x=shot[0], y=shot[1], weapon_id=weapon_id,
-                    ).execute(world, bus)
+                    # Server-auth: apply through the server. Events
+                    # broadcast back to the Client; replay.py mirrors
+                    # the tracking grid mutation. TurnChanged event
+                    # flips is_player_turn via _on_turn_changed handler.
+                    result = server.apply_as(
+                        player_id,
+                        UseWeaponAction(
+                            entity_id=player_id, target_id=npc_id,
+                            x=shot[0], y=shot[1], weapon_id=weapon_id,
+                        ),
+                    )
                     if result.succeeded:
                         was_shielded = result.data.get("shielded", False)
                         if was_shielded:
@@ -818,66 +994,31 @@ def main() -> None:
                                 inventory.consume(selected_weapon)
                                 if selected_weapon.uses == 0:
                                     selected_weapon = None
-                        extra = result.data.get("extra_turn", False)
-                        if not extra:
-                            is_player_turn = False
-                            npc_turn_timer = NPC_TURN_DELAY_MS
                     elif result.message:
                         renderer.add_message(result.message, (200, 150, 50))
 
             elif not is_player_turn and not battle_over:
-                # NPC turn with delay
+                # NPC turn with delay. ai_driver runs server-side and
+                # applies via Server.apply_as — broadcasts events to the
+                # player Client + emits TurnChanged. Audio for the
+                # opponent's shot fires from the shared on_shot handler
+                # on view bus when ShotFired is replayed (no need to
+                # play "cannon" inline). The clean-sink/hit/miss logs
+                # are also handled there.
                 pygame.event.pump()
                 npc_turn_timer -= dt
                 if npc_turn_timer <= 0:
-                    npc_inv = world.get_resource("npc_inventory")
-                    ai_shot = ai_pick_shot(ai_state, npc_fleet.grid)
-                    if ai_shot is None:
-                        is_player_turn = True
-                        continue
-                    shot_x, shot_y = ai_shot
-
-                    # NPC randomly decides whether to use a weapon (30% chance)
-                    npc_weapon = None
-                    if npc_inv and random.random() < 0.30:
-                        weapons = npc_inv.get_weapons()
-                        # Don't pick standard_shot as a "special" weapon
-                        special = [(i, w) for i, w in weapons if w.effect != "single_shot"]
-                        if special:
-                            slot_idx, npc_weapon = random.choice(special)
-
-                    if npc_weapon and npc_weapon.sound:
-                        audio.play(npc_weapon.sound)
-                    else:
-                        audio.play("cannon")
-                    renderer.start_enemy_shot_indicator(npc_weapon)
-                    result = UseWeaponAction(
-                        entity_id=npc_id, target_id=player_id,
-                        x=shot_x, y=shot_y,
-                        weapon_id=(npc_weapon.item_id if npc_weapon else ""),
-                    ).execute(world, bus)
-                    if result.succeeded:
-                        hit = result.data.get("hit", False)
-                        was_shielded = result.data.get("shielded", False)
-                        sunk = result.data.get("sunk", "")
-                        for m in result.data.get("messages", []):
-                            renderer.add_message(f"Enemy: {m}", (200, 100, 100))
-                        if npc_weapon and npc_weapon.is_consumable:
-                            npc_inv.consume(npc_weapon)
-
-                        # AI state tracking
-                        sunk_segs = None
-                        if sunk:
-                            for ship in player_fleet.grid.ships:
-                                if ship.name == sunk:
-                                    sunk_segs = ship.segments
-                                    break
-                        ai_update_after_shot(ai_state, shot_x, shot_y, hit, sunk_segs)
-                        extra = result.data.get("extra_turn", False)
-                        if extra:
-                            npc_turn_timer = NPC_TURN_DELAY_MS
-                        else:
-                            is_player_turn = True
+                    ai_driver.take_turn()
+                    # If the AI somehow took no shot (no valid targets
+                    # — battle should already be over), break the loop
+                    # so we don't busy-spin waiting for a TurnChanged
+                    # that won't arrive.
+                    if not battle_over and is_player_turn is False:
+                        # Reset timer in case AI got extra_turn (hit) —
+                        # _on_turn_changed already does this when turn
+                        # flips back to NPC; this covers the no-action
+                        # safety case.
+                        npc_turn_timer = NPC_TURN_DELAY_MS
 
             if battle_over:
                 states.replace(State.GAME_OVER)
@@ -932,12 +1073,24 @@ def main() -> None:
                     reward_choices = [get_weighted_random_item() for _ in range(3)]
                     states.replace(State.REWARDS)
                 else:
-                    # Lost — full reset. setup() builds a fresh world; the
-                    # listener closures below pick up the new bindings via
-                    # Python's closure-cell semantics (they read by name on
-                    # each call, so rebinding here propagates).
-                    world, bus, renderer, states, player_id, npc_id = setup()
-                    screen = renderer.init_display()
+                    # Lost — full reset. setup() builds a fresh
+                    # SoloSession (new server, new client, new ai_driver,
+                    # new view world). All the local nonlocal vars
+                    # (world, bus, player_id, etc.) get rebound to the
+                    # new objects. The closures (npc_say,
+                    # _bump_reward_gold, _set_battle_over,
+                    # on_npc_chest, on_npc_misses_cleared,
+                    # _on_turn_changed) use late-binding name lookups,
+                    # so they automatically follow the rebind.
+                    session = setup(audio=audio, renderer=renderer)
+                    server = session.server
+                    client = session.client
+                    ai_driver = session.ai_driver
+                    states = session.states
+                    player_id = session.player_id
+                    npc_id = session.npc_id
+                    world = session.world
+                    bus = session.bus
                     npc_tag = world.get_component(npc_id, IsNPC)
                     npc_name = world.get_component(npc_id, Name)
                     renderer.new_enemy_portrait(npc_tag.portrait_key if npc_tag else None)
@@ -947,10 +1100,9 @@ def main() -> None:
                     )
                     templates = world.get_resource("ship_templates")
                     player_fleet = world.get_component(player_id, Fleet)
-                    npc_fleet = world.get_component(npc_id, Fleet)
-                    inventory = world.get_resource("player_inventory")
-                    currency = world.get_resource("player_currency")
-                    audio = world.get_resource("audio")
+                    npc_fleet = server.engine.world.get_component(npc_id, Fleet)
+                    inventory = world.get_component(player_id, Inventory)
+                    currency = world.get_component(player_id, Currency)
                     selected_ship = None
                     horizontal = True
                     reward_choices = []
@@ -962,6 +1114,7 @@ def main() -> None:
                     )
                     is_player_turn = rb.is_player_turn
                     ai_state = rb.ai_state
+                    ai_driver.reset_for_new_round(ai_state)
                     battle_over = rb.battle_over
                     player_won = rb.player_won
                     selected_weapon = rb.selected_weapon
@@ -970,13 +1123,6 @@ def main() -> None:
                     reward_gold = rb.reward_gold
                     stats = rb.stats
                     streak = rb.streak
-                    # Rebuild + re-register handlers on the fresh bus.
-                    # HandlerContext captures world/streak/stats by value,
-                    # so it can't follow the rebind from the outer scope —
-                    # build a new ctx pointing at the fresh objects.
-                    # The npc_say / _bump_reward_gold / _set_battle_over
-                    # closures use late-binding name lookups, so they
-                    # automatically pick up the new world/reward_gold/etc.
                     handler_ctx = HandlerContext(
                         renderer=renderer, audio=audio, world=world,
                         local_id=player_id, streak=streak, stats=stats,
@@ -991,6 +1137,7 @@ def main() -> None:
                     bus.on(BattleOver, make_on_battle_over(handler_ctx))
                     bus.on(MissesCleared, make_on_misses_cleared(handler_ctx))
                     bus.on(MissesCleared, on_npc_misses_cleared)
+                    bus.on(TurnChanged, _on_turn_changed)
 
         # ---------------------------------------------------------------
         # REWARDS — pick 1 of 3
@@ -1059,7 +1206,11 @@ def main() -> None:
                     if hasattr(renderer, "_shop_inv_rects"):
                         for i, rect in enumerate(renderer._shop_inv_rects):
                             if rect.collidepoint(event.pos):
-                                ar = SellAction(entity_id=player_id, slot_index=i).execute(world, bus)
+                                # Shop is client-local (server has no
+                                # opinion on shopping); apply to view.
+                                ar, _ = client.view.engine.apply(
+                                    SellAction(entity_id=player_id, slot_index=i),
+                                )
                                 color = (255, 215, 0) if ar.succeeded else (200, 50, 50)
                                 renderer.add_message(ar.message, color)
                                 if ar.succeeded:
@@ -1077,7 +1228,10 @@ def main() -> None:
 
                     if buy_idx is not None and buy_idx < len(shop_items):
                         item = shop_items[buy_idx]  # for color hint pre-buy
-                        ar = BuyAction(entity_id=player_id, shop_index=buy_idx).execute(world, bus)
+                        # Shop is client-local — apply on view.
+                        ar, _ = client.view.engine.apply(
+                            BuyAction(entity_id=player_id, shop_index=buy_idx),
+                        )
                         color = item.color if ar.succeeded else (200, 50, 50)
                         renderer.add_message(ar.message, color)
                         if ar.succeeded:
@@ -1087,9 +1241,11 @@ def main() -> None:
 
                     # Liar's dice to refresh shop
                     if event.key == pygame.K_d and currency.liars_dice > 0:
-                        ar = RerollShopAction(
-                            entity_id=player_id, count=random.randint(3, 4),
-                        ).execute(world, bus)
+                        ar, _ = client.view.engine.apply(
+                            RerollShopAction(
+                                entity_id=player_id, count=random.randint(3, 4),
+                            ),
+                        )
                         if ar.succeeded:
                             shop_items = world.get_resource("shop_items")
                             audio.play("shop_reroll")
@@ -1099,49 +1255,65 @@ def main() -> None:
 
                     # Continue to next battle
                     if event.key == pygame.K_SPACE:
-                        # Start new round — reset grids, keep inventory/currency
-                        round_num = world.get_resource("turn") + 1
+                        # Start new round — reset grids on BOTH server
+                        # (authoritative) AND view (renderer-readable).
+                        # Inventory + currency persist via the view's
+                        # Player components.
+                        round_num = (server.engine.world.get_resource("turn") or 0) + 1
+                        server.engine.world.set_resource("turn", round_num)
                         world.set_resource("turn", round_num)
 
-                        # New grids for both players
-                        new_player_grid = BattleGrid()
-                        player_fleet.grid = new_player_grid
-                        player_fleet.ships_placed = False
+                        # Fresh server-side grids
+                        server_player_fleet = server.engine.world.get_component(player_id, Fleet)
+                        server_player_fleet.grid = BattleGrid()
+                        server_player_fleet.ships_placed = False
+                        server_npc_fleet = server.engine.world.get_component(npc_id, Fleet)
+                        server_npc_fleet.grid = BattleGrid()
+                        server_npc_fleet.grid.place_ships_randomly(templates)
+                        server_npc_fleet.ships_placed = True
 
-                        new_npc_grid = BattleGrid()
-                        npc_fleet.grid = new_npc_grid
-                        npc_fleet.grid.place_ships_randomly(templates)
-                        npc_fleet.ships_placed = True
+                        # Fresh view-side grids (renderer reads from here)
+                        player_fleet.grid = BattleGrid()
+                        player_fleet.ships_placed = False
+                        view_npc_fleet = world.get_component(npc_id, Fleet)
+                        view_npc_fleet.grid = BattleGrid()
+                        view_npc_fleet.ships_placed = False  # view never sees opponent ships
 
                         # Roll a new NPC profile per round — difficulty scales with run depth.
                         diff_ladder = ["easy", "easy", "medium", "medium", "hard"]
                         chosen_difficulty = diff_ladder[min(round_num, len(diff_ladder) - 1)]
                         profile = data_loader.random_npc_profile(chosen_difficulty) or {}
+                        # Update IsNPC on both server (for AI) and view (for renderer dialogue lookup)
+                        for w in (server.engine.world, world):
+                            tag = w.get_component(npc_id, IsNPC)
+                            name = w.get_component(npc_id, Name)
+                            if tag is not None and profile:
+                                tag.npc_id = profile.get("id", tag.npc_id)
+                                tag.difficulty = profile.get("difficulty", chosen_difficulty)
+                                tag.personality = profile.get("personality", tag.personality)
+                                tag.traits = list(profile.get("traits", []))
+                                tag.dialogue = dict(profile.get("dialogue", {}))
+                                tag.portrait_key = f"portrait_{tag.npc_id}"
+                                if name is not None:
+                                    name.name = profile.get("name", name.name)
                         npc_tag = world.get_component(npc_id, IsNPC)
                         npc_name = world.get_component(npc_id, Name)
-                        if npc_tag is not None and profile:
-                            npc_tag.npc_id = profile.get("id", npc_tag.npc_id)
-                            npc_tag.difficulty = profile.get("difficulty", chosen_difficulty)
-                            npc_tag.personality = profile.get("personality", npc_tag.personality)
-                            npc_tag.traits = list(profile.get("traits", []))
-                            npc_tag.dialogue = dict(profile.get("dialogue", {}))
-                            npc_tag.portrait_key = f"portrait_{npc_tag.npc_id}"
-                            if npc_name is not None:
-                                npc_name.name = profile.get("name", npc_name.name)
 
-                        # Fresh NPC weapons for new round
+                        # Fresh NPC weapons for new round (server-side
+                        # Inventory component on the NPC entity).
                         new_npc_inv = Inventory()
                         for _ in range(random.randint(1, 3)):
                             new_npc_inv.add_item(get_weighted_random_item())
-                        world.set_resource("npc_inventory", new_npc_inv)
+                        server.engine.world.add_component(npc_id, new_npc_inv)
 
-                        # Reset battle state
+                        # Reset battle state + AI memory
                         selected_ship = None
                         horizontal = True
                         rb = _reset_battle_state(
                             player_id, npc_id,
                             difficulty=npc_tag.difficulty if npc_tag else "medium",
                         )
+                        ai_driver.reset_for_new_round(rb.ai_state)
                         is_player_turn = rb.is_player_turn
                         ai_state = rb.ai_state
                         battle_over = rb.battle_over
