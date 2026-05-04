@@ -35,7 +35,8 @@ from engine.actions import (
 )
 from engine.engine import Engine
 from engine.events import (
-    Event, PhaseChanged, ShipPlaced, ChestRevealed, TurnChanged, event_to_dict,
+    Event, PhaseChanged, ShipPlaced, ShipRevealed, ChestRevealed, TurnChanged,
+    event_to_dict,
 )
 from engine.transport import Connection
 
@@ -249,6 +250,12 @@ class Server:
         """
         if isinstance(event, ShipPlaced):
             return [event.entity_id]
+        if isinstance(event, ShipRevealed):
+            # Only the oracle's caster sees the reveal — the target
+            # already knows where their own ships are, and forwarding
+            # the segment list would just be noise (and a tiny intel
+            # leak: "I just got oracle'd").
+            return [event.viewer_id]
         return list(self._conn_for_entity.keys())
 
     # ------------------------------------------------------------------

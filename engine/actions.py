@@ -355,39 +355,76 @@ class MoveShipAction(Action):
 @register_action
 @dataclass
 class RevealShipAction(Action):
-    """Scan a 5x5 area on the target entity's grid; report ship names found.
+    """Reveal one full enemy ship near (x, y) to this entity.
 
-    Used by Oracle's Eye (`reveal_ship` effect). Doesn't damage anything —
-    purely informational.
+    Used by Oracle's Eye (`reveal_ship` effect). Picks the ship with the
+    most segments inside a 5x5 around the click (ties broken by smallest
+    distance to the click), then emits a ``ShipRevealed`` event carrying
+    that ship's full segment list. The shooter's renderer hangs onto the
+    segments as a translucent pink overlay on the tracking grid — the
+    player still has to fire the shots, but they know exactly where.
+
+    Skipped tiles (already HIT/MISS on the tracking grid) are excluded
+    from the overlay since they no longer need a hint.
     """
     target_id: int = 0
     x: int = 0
     y: int = 0
 
     def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.events import ShipRevealed
+        from engine.grid import TileState
         from entities.components import Fleet
 
         target_fleet = world.get_component(self.target_id, Fleet)
         if target_fleet is None:
             return ActionResult.failure("Target has no fleet")
+        viewer_fleet = world.get_component(self.entity_id, Fleet)
+
         grid = target_fleet.grid
-        found_names: list[str] = []
-        for dy in range(-2, 3):
-            for dx in range(-2, 3):
-                nx, ny = self.x + dx, self.y + dy
-                if not grid.in_bounds(nx, ny):
-                    continue
-                ship = grid.get_ship_at(nx, ny)
-                if ship and ship.name not in found_names:
-                    found_names.append(ship.name)
-        if found_names:
-            return ActionResult.success(
-                f"Oracle reveals: {', '.join(found_names)} nearby!",
-                names=found_names,
+
+        candidates: list[tuple[int, int, object]] = []
+        for ship in grid.ships:
+            if ship.is_sunk(grid):
+                continue
+            in_area = sum(
+                1 for sx, sy in ship.segments
+                if abs(sx - self.x) <= 2 and abs(sy - self.y) <= 2
             )
+            if in_area == 0:
+                continue
+            min_dist = min(
+                abs(sx - self.x) + abs(sy - self.y)
+                for sx, sy in ship.segments
+            )
+            candidates.append((in_area, -min_dist, ship))
+
+        if not candidates:
+            return ActionResult.success(
+                "Oracle: nothing in those waters.",
+                ship_name="",
+            )
+
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        ship = candidates[0][2]
+
+        if viewer_fleet is not None:
+            segments = [
+                [sx, sy] for sx, sy in ship.segments
+                if viewer_fleet.grid.tracking[sy][sx] == TileState.UNKNOWN
+            ]
+        else:
+            segments = [[sx, sy] for sx, sy in ship.segments]
+
+        bus.emit(ShipRevealed(
+            viewer_id=self.entity_id,
+            target_id=self.target_id,
+            ship_name=ship.name,
+            segments=segments,
+        ))
         return ActionResult.success(
-            "Oracle: nothing in those waters.",
-            names=[],
+            f"Oracle reveals the {ship.name}!",
+            ship_name=ship.name,
         )
 
 

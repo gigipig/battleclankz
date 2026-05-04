@@ -44,7 +44,7 @@
             "effect": "napalm_chain",
             "rarity": "uncommon",
             "uses": 3,
-            "image": "weapon_ignite",
+            "image": "weapon_napalm",
             "sound": "fire_glauncher",
             "droprate": 24,
             "shoprate": 18,
@@ -203,7 +203,7 @@
             "effect": "random_barrage",
             "rarity": "epic",
             "uses": 1,
-            "image": "weapon_earthquake",
+            "image": "weapon_rainofarrows",
             "sound": "fire_explode_b",
             "droprate": 5,
             "shoprate": 4,
@@ -218,12 +218,13 @@
             "effect": "clear_diag",
             "rarity": "epic",
             "uses": 1,
-            "image": "weapon_rainofarrows",
+            "image": "weapon_elemental",
             "sound": "splash_wilhelm",
             "droprate": 6,
             "shoprate": 5,
             "shopcost_avg": 105,
-            "description": "Twin diagonals tear through the target tile."
+            "description": "Twin diagonals tear ~4 tiles each side of target.",
+            "extra": {"half_len": 4}
         },
         {
             "id": "soul_burn",
@@ -232,7 +233,7 @@
             "effect": "napalm_chain",
             "rarity": "epic",
             "uses": 1,
-            "image": "weapon_ash",
+            "image": "weapon_ignite",
             "sound": "napalm",
             "droprate": 5,
             "shoprate": 4,
@@ -252,8 +253,8 @@
             "droprate": 12,
             "shoprate": 10,
             "shopcost_avg": 60,
-            "description": "Strikes target then jumps to 2 random unknown tiles.",
-            "extra": {"jumps": 2}
+            "description": "Forks to 2 nearby unknown tiles after the strike.",
+            "extra": {"jumps": 2, "radius": 3}
         },
         {
             "id": "plague_strike",
@@ -277,7 +278,7 @@
             "effect": "blast_3x3_chain",
             "rarity": "legendary",
             "uses": 1,
-            "image": "weapon_carcassjack",
+            "image": "weapon_earthquake",
             "sound": "fire_biggun",
             "droprate": 2,
             "shoprate": 2,
@@ -292,7 +293,7 @@
             "effect": "blast_5x5",
             "rarity": "legendary",
             "uses": 1,
-            "image": "weapon_elemental",
+            "image": "weapon_hellfire",
             "sound": "fire_explode_c",
             "droprate": 2,
             "shoprate": 2,
@@ -432,8 +433,8 @@
             "droprate": 8,
             "shoprate": 8,
             "shopcost_avg": 65,
-            "description": "Phase a ship out — next 2 incoming hits pass through.",
-            "extra": {"strength": 2}
+            "description": "Phase a ship out — next 4 incoming hits pass through.",
+            "extra": {"strength": 4}
         },
         {
             "id": "oracle_eye",
@@ -447,7 +448,7 @@
             "droprate": 8,
             "shoprate": 7,
             "shopcost_avg": 70,
-            "description": "Click an enemy tile — reveal one whole nearby ship."
+            "description": "Click an enemy tile — reveals one full nearby ship's location."
         },
         {
             "id": "villager_repair",
@@ -456,7 +457,7 @@
             "effect": "repair",
             "rarity": "common",
             "uses": 3,
-            "image": "powerup_anvil",
+            "image": "powerup_repair",
             "sound": "repair",
             "droprate": 22,
             "shoprate": 20,
@@ -471,7 +472,7 @@
             "effect": "scout",
             "rarity": "uncommon",
             "uses": 3,
-            "image": "powerup_cog",
+            "image": "powerup_outpost",
             "sound": "mech_reload_a",
             "droprate": 18,
             "shoprate": 16,

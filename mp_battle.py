@@ -59,12 +59,12 @@ from engine.battle_renderer import BattleRenderer
 from engine.client import Client
 from engine.events import (
     AllShipsPlaced, BattleOver, ChestRevealed, MissesCleared,
-    PhaseChanged, ShotFired, TurnChanged,
+    PhaseChanged, ShipRevealed, ShotFired, TurnChanged,
 )
 from engine.grid import BattleGrid, TileState, load_ship_templates
 from engine.handlers import (
     HandlerContext, make_on_battle_over, make_on_chest,
-    make_on_misses_cleared, make_on_shot,
+    make_on_misses_cleared, make_on_ship_revealed, make_on_shot,
 )
 from engine.items import (
     Currency, Inventory, get_shop_items, load_item_catalog,
@@ -530,7 +530,9 @@ def _run_battle(client: Client, server: Optional[Server], peer: Peer,
             if hasattr(renderer, "start_weapon_splash"):
                 renderer.start_weapon_splash(selected_weapon, "top")
             if hasattr(renderer, "start_player_shot"):
-                renderer.start_player_shot(selected_weapon, px, py)
+                renderer.start_player_shot(
+                    selected_weapon, px, py, own_grid=grid,
+                )
             client.send_action(UseWeaponAction(
                 entity_id=local_id, target_id=opponent_id,
                 x=px, y=py, weapon_id=weapon_id,
@@ -834,6 +836,7 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
     client.view.bus.on(ChestRevealed, make_on_chest(handler_ctx))
     client.view.bus.on(BattleOver, make_on_battle_over(handler_ctx))
     client.view.bus.on(MissesCleared, make_on_misses_cleared(handler_ctx))
+    client.view.bus.on(ShipRevealed, make_on_ship_revealed(handler_ctx))
 
     # MP-specific: opponent-actor MissesCleared. Server-auth model means
     # the action ran on the server (shared world), so replay.py mutates

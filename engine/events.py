@@ -282,6 +282,31 @@ class PhaseChanged(Event):
 
 @register_event
 @dataclass
+class ShipRevealed(Event):
+    """An Oracle's-Eye-style scan exposed a whole ship to ``viewer_id``.
+
+    The viewer's renderer treats ``segments`` as a translucent ship hint
+    over their tracking grid — UNKNOWN tiles in the set draw as a faint
+    pink outline so the player knows where to aim. Already-resolved
+    HIT/MISS tiles render normally on top.
+
+    ``segments`` is a list of ``[x, y]`` pairs (lists, not tuples — the
+    JSON wire layer flattens tuples to lists, so subscribers should
+    iterate as ``for x, y in event.segments`` and treat each pair as
+    indexable).
+
+    Server filters this event to ``viewer_id`` only — the target whose
+    ship was revealed never receives it (no UI clutter, no leak of
+    "I oracle'd you" intel).
+    """
+    viewer_id: int = 0
+    target_id: int = 0
+    ship_name: str = ""
+    segments: list = field(default_factory=list)
+
+
+@register_event
+@dataclass
 class MissesCleared(Event):
     """Movement or repair effect erased MISS markers from a fleet's view.
 

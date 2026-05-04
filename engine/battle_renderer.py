@@ -20,6 +20,7 @@ water tiles at the new cell size.
 from __future__ import annotations
 
 import os
+import random
 from typing import TYPE_CHECKING
 
 import pygame
@@ -112,7 +113,8 @@ class Effect:
     triggering at the moment the action resolves on the engine side.
     """
 
-    __slots__ = ("sprite_key", "col", "row", "which", "remaining_ms", "delay_ms")
+    __slots__ = ("sprite_key", "col", "row", "which",
+                 "remaining_ms", "lifetime_ms", "delay_ms")
 
     def __init__(self, sprite_key: str, col: int, row: int, which: str,
                  lifetime_ms: int, delay_ms: int = 0) -> None:
@@ -121,26 +123,66 @@ class Effect:
         self.row = row
         self.which = which  # "top" or "bottom"
         self.remaining_ms = lifetime_ms
+        self.lifetime_ms = lifetime_ms
         self.delay_ms = max(0, int(delay_ms))
 
 
+class _SmokePuff:
+    """A single drifting smoke cloud — grows + fades over its lifetime,
+    drifts upward with a small lateral wobble."""
+
+    __slots__ = ("x", "y", "vx", "vy", "remaining_ms", "lifetime_ms",
+                 "start_r", "max_r", "shade")
+
+    def __init__(self, x: float, y: float, vx: float, vy: float,
+                 lifetime_ms: int, start_r: float, max_r: float,
+                 shade: int) -> None:
+        self.x = x
+        self.y = y
+        self.vx = vx
+        self.vy = vy
+        self.lifetime_ms = lifetime_ms
+        self.remaining_ms = lifetime_ms
+        self.start_r = start_r
+        self.max_r = max_r
+        self.shade = shade
+
+
 class WeaponShot:
-    """Player's outgoing shot — small projectile arcs from the bottom of the
-    own panel up to the clicked target tile on the enemy panel. Spatial,
-    grounded, communicates *direction* of fire."""
+    """Player's outgoing shot — a charge phase (cannon rumbles + emits smoke
+    at the muzzle) followed by an accelerating projectile that arcs up to the
+    clicked enemy tile. Spatial, grounded, communicates *direction* of fire."""
 
     __slots__ = (
         "sprite_key", "src_x", "src_y", "dst_x", "dst_y",
         "remaining_ms", "lifetime_ms",
+        "charge_ms", "charge_remaining_ms", "fired",
+        "puffs", "next_puff_ms",
+        "show_cannon",
     )
+    CHARGE_MS = 220
     LIFETIME_MS = 320
+    # Cannon height as a multiple of cell_size. _draw_cannon and
+    # start_player_shot both reference this so the muzzle offset is
+    # consistent — keep them in sync.
+    H_CELLS = 1.8
 
-    def __init__(self, sprite_key: str, src: tuple[int, int], dst: tuple[int, int]) -> None:
+    def __init__(self, sprite_key: str, src: tuple[int, int], dst: tuple[int, int],
+                 show_cannon: bool = True) -> None:
         self.sprite_key = sprite_key
         self.src_x, self.src_y = src
         self.dst_x, self.dst_y = dst
         self.lifetime_ms = self.LIFETIME_MS
         self.remaining_ms = self.LIFETIME_MS
+        # Keep the charge timing identical in both modes so the impact-VFX
+        # delay configured by handlers (vfx_delay=500ms) lines up with the
+        # actual landing moment regardless of show_cannon.
+        self.charge_ms = self.CHARGE_MS
+        self.charge_remaining_ms = self.CHARGE_MS
+        self.fired = False
+        self.puffs: list[_SmokePuff] = []
+        self.next_puff_ms = 0
+        self.show_cannon = show_cannon
 
 
 class WeaponBadge:
@@ -173,6 +215,7 @@ class BattleRenderer:
 
         # Sprite + log state
         self._sprites: dict[str, pygame.Surface] = {}
+        self._explosion_frames: list[pygame.Surface] = []
         self._effects: list[Effect] = []
         self._weapon_shots: list[WeaponShot] = []
         self._weapon_badges: list[WeaponBadge] = []
@@ -198,6 +241,12 @@ class BattleRenderer:
         # ``_draw_and_tick_effects``.
         self._miss_fades: dict[tuple[str, int, int], int] = {}
         self.MISS_FADE_MS = 3000
+
+        # Oracle-revealed enemy-ship segments — overlay on the tracking
+        # grid. Filled by ``mark_ship_revealed`` (called from a
+        # ShipRevealed bus subscriber). Survives until those tiles
+        # resolve to HIT/MISS or ``reset_overlays`` runs between battles.
+        self._revealed_segments: set[tuple[int, int]] = set()
 
     # ------------------------------------------------------------------
     # Backward-compat shims (mp_battle.py + main.py still read these)
@@ -317,6 +366,40 @@ class BattleRenderer:
         except Exception:
             pass
 
+    def _strip_checker_background(
+        self, surface: pygame.Surface, shades: tuple[int, ...],
+    ) -> None:
+        """Mutate ``surface`` so any pixel whose RGB is a uniform gray with
+        value in ``shades`` becomes fully transparent. Used for sprite sheets
+        that fake transparency with a Photoshop-style light-gray checker
+        instead of a real alpha channel."""
+        try:
+            rgb = pygame.surfarray.pixels3d(surface)
+            alpha = pygame.surfarray.pixels_alpha(surface)
+            r = rgb[:, :, 0]
+            g = rgb[:, :, 1]
+            b = rgb[:, :, 2]
+            uniform_gray = (r == g) & (g == b)
+            mask = None
+            for s in shades:
+                m = uniform_gray & (r == s)
+                mask = m if mask is None else (mask | m)
+            if mask is not None:
+                alpha[mask] = 0
+            del rgb
+            del alpha
+        except Exception:
+            # surfarray needs numpy; if unavailable, fall back to a slow
+            # per-pixel scan so the visual still works (just at load cost).
+            w, h = surface.get_size()
+            shade_set = set(shades)
+            transparent = (0, 0, 0, 0)
+            for y in range(h):
+                for x in range(w):
+                    px = surface.get_at((x, y))
+                    if px.r == px.g == px.b and px.r in shade_set:
+                        surface.set_at((x, y), transparent)
+
     def _make_tiled_bg(self, path: str, size: tuple[int, int]) -> pygame.Surface:
         surf = pygame.Surface(size)
         surf.fill(th.BG_DEEP)
@@ -392,6 +475,17 @@ class BattleRenderer:
             if key not in non_card_keys:
                 self._load_sprite(f"{key}_lg", f"assets/items/{fn}", (64, 64))
 
+        # Cannon sprite for the pre-shot charge VFX. Loaded at native size
+        # (we preserve aspect ratio at draw time) and pre-rotated so the
+        # muzzle points up — trajectory is vertical own→enemy panel.
+        cannon_path = "assets/items/cannon-sprite.png"
+        if os.path.exists(cannon_path):
+            try:
+                raw = pygame.image.load(cannon_path).convert_alpha()
+                self._sprites["cannon_up"] = pygame.transform.rotate(raw, 90)
+            except Exception:
+                pass
+
         # Slot frames + portraits
         for rarity in ("common", "uncommon", "rare", "epic", "legendary"):
             self._load_sprite(f"slot_{rarity}", f"assets/items/slot_frame_{rarity}.png", (40, 40))
@@ -424,6 +518,35 @@ class BattleRenderer:
         # VFX
         self._load_sprite("explosion", "assets/vfx/explosion.png", cell)
         self._load_sprite("splash", "assets/vfx/splash.png", cell)
+
+        # Animated explosion sheet — 5x5 frames played in row-major order
+        # over the lifetime of an "explosion" Effect. The source PNG is
+        # paletted with NO real alpha — its "transparent" look is a faked
+        # white/light-gray (255/238) checker. Strip those two shades to
+        # alpha=0 before slicing so the burst doesn't render with a white
+        # square halo on the dark grid.
+        self._explosion_frames = []
+        sheet_path = "assets/items/explosion-sprite-5x5.png"
+        if os.path.exists(sheet_path):
+            try:
+                sheet = pygame.image.load(sheet_path).convert_alpha()
+                self._strip_checker_background(sheet, shades=(255, 238))
+                sw, sh = sheet.get_size()
+                fw, fh = sw // 5, sh // 5
+                # Explosion overflows the impact tile substantially so the
+                # burst reads as a real impact, not a tile-sized icon.
+                target = max(28, int(cs * 2.4))
+                for r in range(5):
+                    for c in range(5):
+                        sub = sheet.subsurface(
+                            pygame.Rect(c * fw, r * fh, fw, fh),
+                        ).copy()
+                        # nearest-neighbor scale — smoothscale bleeds the
+                        # newly-zero-alpha pixels into the burst edges.
+                        sub = pygame.transform.scale(sub, (target, target))
+                        self._explosion_frames.append(sub)
+            except Exception:
+                self._explosion_frames = []
         self._load_sprite("napalm_fire", "assets/vfx/napalm_fire.png", cell)
         self._load_sprite("ship_sinking", "assets/vfx/ship_sinking.png", cell)
         self._load_sprite("chest_open", "assets/vfx/chest_open.png", cell)
@@ -461,23 +584,53 @@ class BattleRenderer:
                 return key
         return None
 
-    def start_player_shot(self, item, target_col: int, target_row: int) -> None:
-        """Player just fired at (col, row) on the enemy grid. Animate a small
-        weapon-icon projectile from the bottom of our own grid (target column)
-        up to the clicked enemy tile — communicates direction of fire without
-        dominating the screen."""
+    def start_player_shot(self, item, target_col: int, target_row: int,
+                          own_grid: "BattleGrid | None" = None) -> None:
+        """Player just fired at (col, row) on the enemy grid. Animate the
+        cannon firing a projectile that arcs up to the clicked enemy tile.
+
+        The cannon is positioned on a random *intact* ship tile from the
+        local fleet — feels like one of our turrets is taking the shot. Falls
+        back to the bottom-row launch point if no ship tile is alive (or no
+        grid was passed)."""
         key = self._resolve_weapon_sprite(item)
         if key is None:
             return
         cs = self.layout.cell_size
-        own_x, own_y = self.layout.own_origin
         enemy_x, enemy_y = self.layout.enemy_origin
         col = max(0, min(GRID_SIZE - 1, int(target_col)))
         row = max(0, min(GRID_SIZE - 1, int(target_row)))
-        # Source: bottom of own grid in the target column (front-line of "our
-        # waters"); dst: target tile center on enemy grid.
-        src = (own_x + col * cs + cs // 2, own_y + (GRID_SIZE - 1) * cs + cs // 2)
         dst = (enemy_x + col * cs + cs // 2, enemy_y + row * cs + cs // 2)
+
+        # IRL mode: own panel is perspective-warped, so axis-aligned cannon
+        # draws don't line up with tiles. Launch from the bottom-center of
+        # the warped panel bbox and skip the cannon visual entirely.
+        if self.layout.irl is not None:
+            bbox = self.layout.irl.local_bbox
+            src = (bbox.x + bbox.w // 2, bbox.y + bbox.h - 4)
+            self._weapon_shots.append(WeaponShot(key, src, dst, show_cannon=False))
+            return
+
+        own_x, own_y = self.layout.own_origin
+        src_col, src_row = col, GRID_SIZE - 1
+        if own_grid is not None:
+            living: list[tuple[int, int]] = []
+            for ry in range(GRID_SIZE):
+                row_state = own_grid.own[ry]
+                for rx in range(GRID_SIZE):
+                    if row_state[rx] == TileState.SHIP:
+                        living.append((rx, ry))
+            if living:
+                src_col, src_row = random.choice(living)
+
+        # Cannon sits CENTERED on the chosen ship tile; src is the muzzle
+        # position (top of cannon), half the cannon height above the tile
+        # center. Smoke vents from there and the projectile launches from
+        # there.
+        cannon_h = max(20, int(cs * WeaponShot.H_CELLS))
+        tile_cx = own_x + src_col * cs + cs // 2
+        tile_cy = own_y + src_row * cs + cs // 2
+        src = (tile_cx, tile_cy - cannon_h // 2)
         self._weapon_shots.append(WeaponShot(key, src, dst))
 
     def start_enemy_shot_indicator(self, item) -> None:
@@ -507,6 +660,26 @@ class BattleRenderer:
             duration_ms = self.MISS_FADE_MS
         for x, y in tiles:
             self._miss_fades[(kind, int(x), int(y))] = int(duration_ms)
+
+    def mark_ship_revealed(self, segments) -> None:
+        """Add Oracle-revealed segments to the tracking-grid overlay.
+
+        Accepts the shape carried by ``ShipRevealed.segments`` — list of
+        [x, y] pairs (lists post wire-deserialize, tuples in-process).
+        Already-resolved HIT/MISS tiles render normally on top, so the
+        overlay is only a hint, never a state mutation.
+        """
+        for pair in segments:
+            x, y = int(pair[0]), int(pair[1])
+            self._revealed_segments.add((x, y))
+
+    def reset_battle_overlays(self) -> None:
+        """Clear per-battle visual state. Call between battles."""
+        self._revealed_segments.clear()
+        self._miss_fades.clear()
+        self._effects.clear()
+        self._weapon_shots.clear()
+        self._weapon_badges.clear()
 
     def new_enemy_portrait(self, portrait_key: str | None = None) -> None:
         import random as _r
@@ -709,7 +882,9 @@ class BattleRenderer:
                     elif tile == TileState.MISS:
                         self._draw_miss_marker(screen, rect)
                     elif tile == TileState.UNKNOWN:
-                        if fog is not None:
+                        if (col, row) in self._revealed_segments:
+                            self._draw_revealed_hint(screen, rect)
+                        elif fog is not None:
                             screen.blit(fog, rect.topleft)
                 else:
                     tile = grid.own[row][col]
@@ -880,6 +1055,31 @@ class BattleRenderer:
         cx, cy = rect.center
         r = max(5, rect.w // 4)
         pygame.draw.circle(screen, th.ACCENT_CYAN, (cx, cy), r, 2)
+
+    def _draw_revealed_hint(self, screen: pygame.Surface, rect: pygame.Rect) -> None:
+        """Faint ship-segment hint on Oracle-revealed tracking tiles.
+
+        Drawn instead of the fog overlay on UNKNOWN tiles that are in
+        ``_revealed_segments``. Translucent pink fill + corner brackets
+        so the player reads it as "ship is here, go shoot it," without
+        claiming the tile is already hit.
+        """
+        cs = rect.w
+        surf = pygame.Surface((cs, cs), pygame.SRCALPHA)
+        surf.fill((*th.ACCENT_PINK, 55))
+        bracket = (*th.ACCENT_PINK, 200)
+        thickness = 2
+        arm = max(4, cs // 4)
+        # Four corner brackets — read clearly at any cell size.
+        pygame.draw.line(surf, bracket, (2, 2), (2 + arm, 2), thickness)
+        pygame.draw.line(surf, bracket, (2, 2), (2, 2 + arm), thickness)
+        pygame.draw.line(surf, bracket, (cs - 3, 2), (cs - 3 - arm, 2), thickness)
+        pygame.draw.line(surf, bracket, (cs - 3, 2), (cs - 3, 2 + arm), thickness)
+        pygame.draw.line(surf, bracket, (2, cs - 3), (2 + arm, cs - 3), thickness)
+        pygame.draw.line(surf, bracket, (2, cs - 3), (2, cs - 3 - arm), thickness)
+        pygame.draw.line(surf, bracket, (cs - 3, cs - 3), (cs - 3 - arm, cs - 3), thickness)
+        pygame.draw.line(surf, bracket, (cs - 3, cs - 3), (cs - 3, cs - 3 - arm), thickness)
+        screen.blit(surf, rect.topleft)
 
     def _draw_miss_fade(self, screen: pygame.Surface, rect: pygame.Rect, remaining_ms: int) -> None:
         """Draw a fading miss-ring on a cell that was just cleared by a
@@ -1377,7 +1577,10 @@ class BattleRenderer:
                 alive.append(eff)
                 continue
             sprite = self._sprites.get(eff.sprite_key)
-            if sprite is None:
+            has_anim_frames = (
+                eff.sprite_key == "explosion" and bool(self._explosion_frames)
+            )
+            if sprite is None and not has_anim_frames:
                 continue
             # In IRL mode the local (bottom) board is perspective-warped, so
             # axis-aligned effect sprites would not register against the
@@ -1390,13 +1593,27 @@ class BattleRenderer:
                 continue
             origin = self.layout.enemy_origin if eff.which == "top" else self.layout.own_origin
             rect = pygame.Rect(origin[0] + eff.col * cs, origin[1] + eff.row * cs, cs, cs)
-            ratio = max(0.0, min(1.0, eff.remaining_ms / 450.0))
-            if ratio < 0.4:
-                faded = sprite.copy()
-                faded.set_alpha(int(255 * (ratio / 0.4)))
-                screen.blit(faded, rect.topleft)
+            if has_anim_frames:
+                # Animated 5×5 explosion: pick frame from elapsed-fraction of
+                # lifetime; centered on the tile, frames carry their own alpha
+                # so no extra fade.
+                frames = self._explosion_frames
+                lifetime = max(1, eff.lifetime_ms)
+                elapsed = max(0, lifetime - eff.remaining_ms)
+                idx = min(len(frames) - 1, int(elapsed / lifetime * len(frames)))
+                frame = frames[idx]
+                fr = frame.get_rect(
+                    center=(rect.x + cs // 2, rect.y + cs // 2),
+                )
+                screen.blit(frame, fr.topleft)
             else:
-                screen.blit(sprite, rect.topleft)
+                ratio = max(0.0, min(1.0, eff.remaining_ms / 450.0))
+                if ratio < 0.4:
+                    faded = sprite.copy()
+                    faded.set_alpha(int(255 * (ratio / 0.4)))
+                    screen.blit(faded, rect.topleft)
+                else:
+                    screen.blit(sprite, rect.topleft)
             eff.remaining_ms -= dt
             if eff.remaining_ms > 0:
                 alive.append(eff)
@@ -1422,33 +1639,159 @@ class BattleRenderer:
     def _draw_and_tick_shots(self, screen: pygame.Surface, dt: int) -> None:
         alive: list[WeaponShot] = []
         size = max(20, int(self.layout.cell_size * 1.1))
+        cs = self.layout.cell_size
         for sh in self._weapon_shots:
             sprite = self._sprites.get(sh.sprite_key)
             if sprite is None:
                 continue
-            t = 1.0 - max(0.0, sh.remaining_ms / sh.lifetime_ms)  # 0 → 1
-            # ease-out for the travel: t' = 1 - (1-t)^2 — feels like the
-            # projectile decelerates slightly into the target.
-            tp = 1.0 - (1.0 - t) * (1.0 - t)
-            x = sh.src_x + (sh.dst_x - sh.src_x) * tp
-            y = sh.src_y + (sh.dst_y - sh.src_y) * tp
-            # Vertical arc — apex at midpoint, lifted ~1.4 cells.
-            arc = -self.layout.cell_size * 0.85 * (4 * tp * (1 - tp))
-            y += arc
-            try:
-                scaled = pygame.transform.smoothscale(sprite, (size, size))
-            except (pygame.error, ValueError):
-                scaled = pygame.transform.scale(sprite, (size, size))
-            # Brief fade-in at start, full opacity after; no fade-out — the
-            # tile-VFX explosion takes over visually at the destination.
-            alpha = int(255 * min(1.0, tp / 0.20)) if tp < 0.20 else 255
-            scaled.set_alpha(max(0, min(255, alpha)))
-            rect = scaled.get_rect(center=(int(x), int(y)))
-            screen.blit(scaled, rect.topleft)
+
+            charging = sh.charge_remaining_ms > 0
+
+            if charging:
+                if sh.show_cannon:
+                    # Pre-fire rumble: small puffs vent from the muzzle while
+                    # the charge winds up.
+                    sh.next_puff_ms -= dt
+                    if sh.next_puff_ms <= 0:
+                        sh.next_puff_ms = random.randint(35, 70)
+                        sh.puffs.append(_SmokePuff(
+                            x=sh.src_x + random.uniform(-cs * 0.10, cs * 0.10),
+                            y=sh.src_y - cs * 0.05,
+                            vx=random.uniform(-0.012, 0.012) * cs,
+                            vy=random.uniform(-0.05, -0.02) * cs,
+                            lifetime_ms=random.randint(260, 380),
+                            start_r=cs * 0.06,
+                            max_r=cs * random.uniform(0.18, 0.26),
+                            shade=random.randint(170, 200),
+                        ))
+                    shake_x = random.randint(-2, 2)
+                    shake_y = random.randint(-1, 1)
+                    self._draw_cannon(screen, sh, offset=(shake_x, shake_y))
+                    self._tick_and_draw_puffs(screen, sh, dt)
+                sh.charge_remaining_ms -= dt
+                if sh.charge_remaining_ms <= 0 and not sh.fired:
+                    if sh.show_cannon:
+                        self._spawn_fire_burst(sh)
+                    sh.fired = True
+                alive.append(sh)
+                continue
+
+            # Projectile only renders while in flight — at impact (remaining
+            # <= 0) it disappears instantly; the explosion VFX takes over.
+            in_flight = sh.remaining_ms > 0
+            if in_flight:
+                travel_t = 1.0 - max(0.0, sh.remaining_ms / sh.lifetime_ms)  # 0 → 1
+                # ease-in: t' = t² — projectile starts slow at the muzzle then
+                # accelerates into the target. Arc factor 0.85 → 1.15 reads
+                # more ballistic at a glance.
+                tp = travel_t * travel_t
+                x = sh.src_x + (sh.dst_x - sh.src_x) * tp
+                y = sh.src_y + (sh.dst_y - sh.src_y) * tp
+                arc = -cs * 1.15 * (4 * tp * (1 - tp))
+                y += arc
+                try:
+                    scaled = pygame.transform.smoothscale(sprite, (size, size))
+                except (pygame.error, ValueError):
+                    scaled = pygame.transform.scale(sprite, (size, size))
+                alpha = int(255 * min(1.0, travel_t / 0.20)) if travel_t < 0.20 else 255
+                scaled.set_alpha(max(0, min(255, alpha)))
+                rect = scaled.get_rect(center=(int(x), int(y)))
+                screen.blit(scaled, rect.topleft)
+
+            if sh.show_cannon:
+                # Cannon recoil — kicks down then settles over ~180ms.
+                elapsed_after_fire = sh.lifetime_ms - sh.remaining_ms
+                recoil_t = max(0.0, min(1.0, elapsed_after_fire / 180.0))
+                recoil_offset_y = int(cs * 0.18 * (1.0 - recoil_t) ** 2)
+                self._draw_cannon(screen, sh, offset=(0, recoil_offset_y))
+                self._tick_and_draw_puffs(screen, sh, dt)
+
             sh.remaining_ms -= dt
-            if sh.remaining_ms > 0:
+            if sh.remaining_ms > 0 or sh.puffs:
                 alive.append(sh)
         self._weapon_shots = alive
+
+    def _draw_cannon(self, screen: pygame.Surface, sh: WeaponShot,
+                     offset: tuple[int, int] = (0, 0)) -> None:
+        """Draw the cannon at the launch point with its muzzle aligned to
+        ``sh.src``. ``offset`` shifts the cannon (used for charge-shake and
+        post-fire recoil)."""
+        cannon = self._sprites.get("cannon_up")
+        if cannon is None:
+            return
+        cs = self.layout.cell_size
+        sw, sh_px = cannon.get_size()
+        if sw <= 0 or sh_px <= 0:
+            return
+        # Size by height — pre-rotation source is ~2:1 (now 1:2 after rotate);
+        # sizing by width would push the body well past the grid edge. Height
+        # factor lives on WeaponShot so start_player_shot's muzzle offset
+        # stays consistent with what's drawn here.
+        target_h = max(20, int(cs * WeaponShot.H_CELLS))
+        target_w = max(14, int(target_h * sw / sh_px))
+        try:
+            scaled = pygame.transform.smoothscale(cannon, (target_w, target_h))
+        except (pygame.error, ValueError):
+            scaled = pygame.transform.scale(cannon, (target_w, target_h))
+        cx = sh.src_x + offset[0]
+        cy = sh.src_y + target_h // 2 + offset[1]
+        rect = scaled.get_rect(center=(int(cx), int(cy)))
+        screen.blit(scaled, rect.topleft)
+
+    def _spawn_fire_burst(self, sh: WeaponShot) -> None:
+        """Big puff cluster + a few sharper flash puffs at the muzzle when
+        the cannon fires."""
+        cs = self.layout.cell_size
+        for _ in range(6):
+            sh.puffs.append(_SmokePuff(
+                x=sh.src_x + random.uniform(-cs * 0.12, cs * 0.12),
+                y=sh.src_y + random.uniform(-cs * 0.08, cs * 0.04),
+                vx=random.uniform(-0.06, 0.06) * cs,
+                vy=random.uniform(-0.10, -0.04) * cs,
+                lifetime_ms=random.randint(380, 520),
+                start_r=cs * 0.10,
+                max_r=cs * random.uniform(0.32, 0.46),
+                shade=random.randint(190, 225),
+            ))
+        for _ in range(3):
+            sh.puffs.append(_SmokePuff(
+                x=sh.src_x + random.uniform(-cs * 0.06, cs * 0.06),
+                y=sh.src_y + random.uniform(-cs * 0.04, cs * 0.04),
+                vx=random.uniform(-0.10, 0.10) * cs,
+                vy=random.uniform(-0.16, -0.08) * cs,
+                lifetime_ms=random.randint(140, 220),
+                start_r=cs * 0.08,
+                max_r=cs * random.uniform(0.20, 0.30),
+                shade=240,
+            ))
+
+    def _tick_and_draw_puffs(self, screen: pygame.Surface, sh: WeaponShot,
+                             dt: int) -> None:
+        if not sh.puffs:
+            return
+        alive: list[_SmokePuff] = []
+        for p in sh.puffs:
+            p.x += p.vx * dt * 0.01
+            p.y += p.vy * dt * 0.01
+            prog = 1.0 - max(0.0, p.remaining_ms / p.lifetime_ms)
+            r = p.start_r + (p.max_r - p.start_r) * prog
+            if prog < 0.30:
+                a = 200 * (prog / 0.30)
+            else:
+                a = 200 * (1.0 - (prog - 0.30) / 0.70)
+            alpha = max(0, min(220, int(a)))
+            if alpha > 0 and r > 0.5:
+                d = max(2, int(r * 2))
+                surf = pygame.Surface((d, d), pygame.SRCALPHA)
+                pygame.draw.circle(
+                    surf, (p.shade, p.shade, p.shade, alpha),
+                    (d // 2, d // 2), max(1, int(r)),
+                )
+                screen.blit(surf, (int(p.x - r), int(p.y - r)))
+            p.remaining_ms -= dt
+            if p.remaining_ms > 0:
+                alive.append(p)
+        sh.puffs = alive
 
     def _draw_and_tick_badges(self, screen: pygame.Surface, dt: int) -> None:
         alive: list[WeaponBadge] = []

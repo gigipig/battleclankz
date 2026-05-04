@@ -13,7 +13,7 @@ import pygame
 from engine.ecs import World
 from engine.events import (
     AllShipsPlaced, BattleOver, ChestRevealed, EventBus, MissesCleared,
-    PhaseChanged, ShotFired, TurnChanged,
+    PhaseChanged, ShipRevealed, ShotFired, TurnChanged,
 )
 from engine.game_state import StateStack, State
 from engine.grid import BattleGrid, load_ship_templates
@@ -36,7 +36,7 @@ from engine import data_loader
 from engine.audio import load_all_audio
 from engine.handlers import (
     HandlerContext, make_on_shot, make_on_chest,
-    make_on_battle_over, make_on_misses_cleared,
+    make_on_battle_over, make_on_misses_cleared, make_on_ship_revealed,
 )
 from engine.server import Server
 from engine.transport import make_local_pair
@@ -156,6 +156,12 @@ def setup(audio=None, renderer=None, round_num: int = 0) -> SoloSession:
         audio = load_all_audio()
     if renderer is None:
         renderer = BattleRenderer()
+    # Wipe any per-battle visual state lingering from a previous round
+    # (oracle reveals, miss-fade timers). Renderer is reused across
+    # rounds; without this, oracle pins from round 1 would persist
+    # onto round 2's tracking grid.
+    if hasattr(renderer, "reset_battle_overlays"):
+        renderer.reset_battle_overlays()
 
     # ---- Server: holds the authoritative world ----
     server = Server()
@@ -675,6 +681,7 @@ def main() -> None:
     bus.on(BattleOver, make_on_battle_over(handler_ctx))
     bus.on(MissesCleared, make_on_misses_cleared(handler_ctx))
     bus.on(MissesCleared, on_npc_misses_cleared)
+    bus.on(ShipRevealed, make_on_ship_revealed(handler_ctx))
 
     # Server-auth turn management: server emits TurnChanged after each
     # shoot. Update local is_player_turn + reset NPC delay timer when
@@ -944,7 +951,12 @@ def main() -> None:
                         entity_id=player_id, target_id=npc_id,
                         x=shot[0], y=shot[1],
                     ))
-                    renderer.add_message(ar.message, (200, 180, 80))
+                    # Successful reveals get their flavor line from the
+                    # ShipRevealed bus handler (with segment count); only
+                    # surface the ack message on a "nothing in those
+                    # waters" outcome so the player knows it consumed.
+                    if not ar.data.get("ship_name"):
+                        renderer.add_message(ar.message, (200, 180, 80))
                     audio.play("shop_reroll")
                     inventory.consume(selected_weapon)
                     if selected_weapon.uses == 0:
@@ -970,7 +982,10 @@ def main() -> None:
                         audio.play(selected_weapon.sound)
                     else:
                         audio.play("cannon")
-                    renderer.start_player_shot(selected_weapon, shot[0], shot[1])
+                    renderer.start_player_shot(
+                        selected_weapon, shot[0], shot[1],
+                        own_grid=player_fleet.grid,
+                    )
                     # Server-auth: apply through the server. Events
                     # broadcast back to the Client; replay.py mirrors
                     # the tracking grid mutation. TurnChanged event

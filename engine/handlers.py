@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from engine.events import (
-    BattleOver, ChestRevealed, MissesCleared, ShotFired,
+    BattleOver, ChestRevealed, MissesCleared, ShipRevealed, ShotFired,
 )
 from engine.items import Currency, Inventory, roll_chest_loot
 
@@ -109,8 +109,9 @@ def make_on_shot(ctx: HandlerContext) -> Callable[[ShotFired], None]:
     """Audio + VFX + streak + stats + gold reactions to a resolved shot.
 
     Mirrors solo's `on_shot` exactly:
-      * Local shots: 280ms VFX delay + 300-340ms SFX delay, so the
-        impact lands when the projectile arrives.
+      * Local shots: 500ms VFX delay + 520-560ms SFX delay, so the
+        impact lands when the projectile arrives. Total launch budget is
+        cannon charge (~220ms) + projectile travel (~320ms).
       * Opponent shots: 0ms VFX delay + 100-150ms SFX delay (no
         projectile to wait for, just an informational badge).
       * Stats incremented only when local is the shooter.
@@ -124,11 +125,12 @@ def make_on_shot(ctx: HandlerContext) -> Callable[[ShotFired], None]:
         coord = f"{chr(65 + event.x)}{event.y + 1}"
         is_local_shot = event.shooter_id == ctx.local_id
         which = "top" if is_local_shot else "bottom"
-        # Local shots get an animated projectile (~320ms) that needs to
+        # Local shots run a charge phase (~220ms cannon rumble + smoke) and
+        # then an accelerating projectile (~320ms travel) that needs to
         # *land* before the impact VFX fires. Opponent shots only show an
         # informational badge, so resolve immediately.
-        vfx_delay = 280 if is_local_shot else 0
-        sfx_lo, sfx_hi = (300, 340) if is_local_shot else (100, 150)
+        vfx_delay = 500 if is_local_shot else 0
+        sfx_lo, sfx_hi = (520, 560) if is_local_shot else (100, 150)
 
         # Show the opponent's incoming-fire indicator the moment we hear
         # about their shot. Renderer falls back to the standard icon when
@@ -321,6 +323,30 @@ def make_on_battle_over(ctx: HandlerContext) -> Callable[[BattleOver], None]:
             ctx.on_battle_over(won)
 
     return on_battle_over
+
+
+def make_on_ship_revealed(ctx: HandlerContext) -> Callable[[ShipRevealed], None]:
+    """Oracle's-Eye reveal — draw the segments as a translucent overlay
+    on the local player's tracking grid.
+
+    Server filters this event to ``viewer_id`` only, so in MP it should
+    only ever land on the caster's client. We still gate on ``local_id``
+    defensively (and so solo's fire-and-forget local emission, which
+    isn't filtered, also works correctly)."""
+
+    def on_ship_revealed(event: ShipRevealed) -> None:
+        if event.viewer_id != ctx.local_id:
+            return
+        if not hasattr(ctx.renderer, "mark_ship_revealed"):
+            return
+        ctx.renderer.mark_ship_revealed(event.segments)
+        n = len(event.segments)
+        ctx.renderer.add_message(
+            f"Oracle reveals the {event.ship_name} ({n} segment{'s' if n != 1 else ''})!",
+            (200, 180, 80),
+        )
+
+    return on_ship_revealed
 
 
 def make_on_misses_cleared(ctx: HandlerContext) -> Callable[[MissesCleared], None]:

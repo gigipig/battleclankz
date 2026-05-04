@@ -199,10 +199,11 @@ def apply_clear_row(
     bus: "EventBus",
     shooter_id: int,
     target_id: int,
+    label: str = "Broadside",
 ) -> list[str]:
     tiles = [(c, y) for c in range(target_grid.size)]
     return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Broadside",
+        target_grid, shooter_grid, tiles, label,
         bus, shooter_id, target_id,
     )
 
@@ -214,10 +215,11 @@ def apply_clear_col(
     bus: "EventBus",
     shooter_id: int,
     target_id: int,
+    label: str = "Torpedo Salvo",
 ) -> list[str]:
     tiles = [(x, r) for r in range(target_grid.size)]
     return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Torpedo Salvo",
+        target_grid, shooter_grid, tiles, label,
         bus, shooter_id, target_id,
     )
 
@@ -229,10 +231,11 @@ def apply_carpet_bomb(
     bus: "EventBus",
     shooter_id: int,
     target_id: int,
+    label: str = "Carpet Bomb",
 ) -> list[str]:
     tiles = [(x + dx, y) for dx in range(-2, 3) if dx != 0]
     return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Carpet Bomb",
+        target_grid, shooter_grid, tiles, label,
         bus, shooter_id, target_id,
     )
 
@@ -244,10 +247,11 @@ def apply_cross_strike(
     bus: "EventBus",
     shooter_id: int,
     target_id: int,
+    label: str = "Kraken's Grasp",
 ) -> list[str]:
     tiles = [(x + dx, y + dy) for dx, dy in [(0, -1), (0, 1), (-1, 0), (1, 0)]]
     return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Kraken's Grasp",
+        target_grid, shooter_grid, tiles, label,
         bus, shooter_id, target_id,
     )
 
@@ -260,6 +264,7 @@ def apply_random_barrage(
     shooter_id: int,
     target_id: int,
     count: int = 6,
+    label: str = "Meteor Shower",
 ) -> list[str]:
     candidates = [
         (cx, cy)
@@ -269,7 +274,7 @@ def apply_random_barrage(
     ]
     random.shuffle(candidates)
     return apply_area_effect(
-        target_grid, shooter_grid, candidates[:count], "Meteor Shower",
+        target_grid, shooter_grid, candidates[:count], label,
         bus, shooter_id, target_id,
     )
 
@@ -281,18 +286,25 @@ def apply_clear_diag(
     bus: "EventBus",
     shooter_id: int,
     target_id: int,
+    label: str = "Tidal Wave",
+    half_len: int = 4,
 ) -> list[str]:
+    """Both diagonals through (x,y), clipped to ±half_len so the effect
+    stays in line with other epic-rarity weapons (kraken=5, meteor=6,
+    siege_roller=10). Default ±4 caps the tile count near 16."""
     n = target_grid.size
     tiles: list[tuple[int, int]] = []
-    for d in range(-n, n):
+    for d in range(-half_len, half_len + 1):
+        if d == 0:
+            continue
         a, b = x + d, y + d
-        if 0 <= a < n and 0 <= b < n and (a, b) != (x, y):
+        if 0 <= a < n and 0 <= b < n:
             tiles.append((a, b))
         a, b = x + d, y - d
-        if 0 <= a < n and 0 <= b < n and (a, b) != (x, y):
+        if 0 <= a < n and 0 <= b < n:
             tiles.append((a, b))
     return apply_area_effect(
-        target_grid, shooter_grid, tiles, "Tidal Wave",
+        target_grid, shooter_grid, tiles, label,
         bus, shooter_id, target_id,
     )
 
@@ -305,16 +317,45 @@ def apply_chain_jump(
     shooter_id: int,
     target_id: int,
     jumps: int = 2,
+    radius: int = 3,
+    label: str = "Chain Lightning",
 ) -> list[str]:
-    candidates = [
-        (cx, cy)
-        for cy in range(target_grid.size)
-        for cx in range(target_grid.size)
-        if shooter_grid.tracking[cy][cx] == TileState.UNKNOWN and (cx, cy) != (x, y)
-    ]
-    random.shuffle(candidates)
+    """Walking jumps: pick an unknown tile within `radius` of the previous
+    strike, repeat. Falls back to any unknown if nothing nearby — keeps
+    the chain feeling connected instead of teleporting across the grid."""
+    n = target_grid.size
+
+    def unknowns_near(cx: int, cy: int, used: set[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [
+            (nx, ny)
+            for ny in range(max(0, cy - radius), min(n, cy + radius + 1))
+            for nx in range(max(0, cx - radius), min(n, cx + radius + 1))
+            if (nx, ny) not in used
+            and (nx, ny) != (cx, cy)
+            and shooter_grid.tracking[ny][nx] == TileState.UNKNOWN
+        ]
+
+    used: set[tuple[int, int]] = {(x, y)}
+    chain_tiles: list[tuple[int, int]] = []
+    cx, cy = x, y
+    for _ in range(jumps):
+        nearby = unknowns_near(cx, cy, used)
+        if not nearby:
+            # Fall back to any unknown so the weapon doesn't fizzle.
+            nearby = [
+                (gx, gy)
+                for gy in range(n) for gx in range(n)
+                if (gx, gy) not in used
+                and shooter_grid.tracking[gy][gx] == TileState.UNKNOWN
+            ]
+            if not nearby:
+                break
+        nx, ny = random.choice(nearby)
+        chain_tiles.append((nx, ny))
+        used.add((nx, ny))
+        cx, cy = nx, ny
     return apply_area_effect(
-        target_grid, shooter_grid, candidates[:jumps], "Chain Lightning",
+        target_grid, shooter_grid, chain_tiles, label,
         bus, shooter_id, target_id,
     )
 
@@ -433,24 +474,43 @@ def dispatch(
             max_recursions=int(extra.get("max_recursions", 2)),
         )
     elif effect == "clear_row":
-        return apply_clear_row(target_grid, shooter_grid, y, bus, shooter_id, target_id)
+        return apply_clear_row(
+            target_grid, shooter_grid, y, bus, shooter_id, target_id,
+            label=(weapon.name if weapon else "Broadside"),
+        )
     elif effect == "clear_col":
-        return apply_clear_col(target_grid, shooter_grid, x, bus, shooter_id, target_id)
+        return apply_clear_col(
+            target_grid, shooter_grid, x, bus, shooter_id, target_id,
+            label=(weapon.name if weapon else "Torpedo Salvo"),
+        )
     elif effect == "carpet_bomb":
-        return apply_carpet_bomb(target_grid, shooter_grid, x, y, bus, shooter_id, target_id)
+        return apply_carpet_bomb(
+            target_grid, shooter_grid, x, y, bus, shooter_id, target_id,
+            label=(weapon.name if weapon else "Carpet Bomb"),
+        )
     elif effect == "cross_strike":
-        return apply_cross_strike(target_grid, shooter_grid, x, y, bus, shooter_id, target_id)
+        return apply_cross_strike(
+            target_grid, shooter_grid, x, y, bus, shooter_id, target_id,
+            label=(weapon.name if weapon else "Kraken's Grasp"),
+        )
     elif effect == "random_barrage":
         return apply_random_barrage(
             target_grid, shooter_grid, x, y, bus, shooter_id, target_id,
             count=int(extra.get("count", 6)),
+            label=(weapon.name if weapon else "Meteor Shower"),
         )
     elif effect == "clear_diag":
-        return apply_clear_diag(target_grid, shooter_grid, x, y, bus, shooter_id, target_id)
+        return apply_clear_diag(
+            target_grid, shooter_grid, x, y, bus, shooter_id, target_id,
+            label=(weapon.name if weapon else "Tidal Wave"),
+            half_len=int(extra.get("half_len", 4)),
+        )
     elif effect == "chain_jump":
         return apply_chain_jump(
             target_grid, shooter_grid, x, y, bus, shooter_id, target_id,
             jumps=int(extra.get("jumps", 2)),
+            radius=int(extra.get("radius", 3)),
+            label=(weapon.name if weapon else "Chain Lightning"),
         )
     elif effect == "sonar":
         return apply_sonar(target_grid, x, y)
