@@ -629,7 +629,7 @@ def _run_shop(client: Client, server: Optional[Server], peer: Peer,
                 if hasattr(renderer, "_shop_inv_rects"):
                     for i, rect in enumerate(renderer._shop_inv_rects):
                         if rect.collidepoint(ev.pos):
-                            res, _ = client.view.engine.apply(SellAction(
+                            res, _ = client.view.apply(SellAction(
                                 entity_id=local_id, slot_index=i,
                             ))
                             color = (255, 215, 0) if res.succeeded else (200, 50, 50)
@@ -643,7 +643,7 @@ def _run_shop(client: Client, server: Optional[Server], peer: Peer,
                     buy_idx = ev.key - pygame.K_1
                 if buy_idx is not None and buy_idx < len(shop):
                     item = shop[buy_idx]
-                    res, _ = client.view.engine.apply(BuyAction(
+                    res, _ = client.view.apply(BuyAction(
                         entity_id=local_id, shop_index=buy_idx,
                     ))
                     color = item.color if res.succeeded else (200, 50, 50)
@@ -651,7 +651,7 @@ def _run_shop(client: Client, server: Optional[Server], peer: Peer,
                     if res.succeeded:
                         audio.play("shop_buy")
                 if ev.key == pygame.K_d and currency.liars_dice > 0:
-                    res, _ = client.view.engine.apply(RerollShopAction(
+                    res, _ = client.view.apply(RerollShopAction(
                         entity_id=local_id, count=random.randint(3, 4),
                     ))
                     if res.succeeded:

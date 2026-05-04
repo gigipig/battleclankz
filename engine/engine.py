@@ -18,7 +18,7 @@ Why a thin facade rather than a full game-tick reducer:
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Callable
 
 from engine.actions import Action, ActionResult
 from engine.ecs import World

@@ -20,7 +20,6 @@ entity (the game map, turn counter, camera position, etc.).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, Type, TypeVar, Iterator
 
 T = TypeVar("T")

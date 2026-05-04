@@ -1812,7 +1812,6 @@ class BattleRenderer:
             screen.blit(f, (inner.centerx - f.get_width() // 2, inner.bottom - f.get_height() - 8))
 
     def _draw_shop_inventory(self, screen, inventory, y) -> None:
-        from engine.items import RARITY_COLORS
         ox = self.layout.win_w // 2 - 160
         screen.blit(th.Fonts.mono_small.render("YOUR INVENTORY", True, th.TEXT_DIM), (ox, y))
         y += 18

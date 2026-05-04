@@ -816,7 +816,7 @@ def main() -> None:
                         # mutate world state. Apply on view to log it,
                         # then manually flip turn (no TurnChanged event
                         # since EndTurn isn't a Shoot/UseWeapon).
-                        ar, _ = client.view.engine.apply(
+                        ar, _ = client.view.apply(
                             EndTurnAction(entity_id=player_id),
                         )
                         renderer.add_message(ar.message, (200, 180, 80))
@@ -1208,7 +1208,7 @@ def main() -> None:
                             if rect.collidepoint(event.pos):
                                 # Shop is client-local (server has no
                                 # opinion on shopping); apply to view.
-                                ar, _ = client.view.engine.apply(
+                                ar, _ = client.view.apply(
                                     SellAction(entity_id=player_id, slot_index=i),
                                 )
                                 color = (255, 215, 0) if ar.succeeded else (200, 50, 50)
@@ -1229,7 +1229,7 @@ def main() -> None:
                     if buy_idx is not None and buy_idx < len(shop_items):
                         item = shop_items[buy_idx]  # for color hint pre-buy
                         # Shop is client-local — apply on view.
-                        ar, _ = client.view.engine.apply(
+                        ar, _ = client.view.apply(
                             BuyAction(entity_id=player_id, shop_index=buy_idx),
                         )
                         color = item.color if ar.succeeded else (200, 50, 50)
@@ -1241,7 +1241,7 @@ def main() -> None:
 
                     # Liar's dice to refresh shop
                     if event.key == pygame.K_d and currency.liars_dice > 0:
-                        ar, _ = client.view.engine.apply(
+                        ar, _ = client.view.apply(
                             RerollShopAction(
                                 entity_id=player_id, count=random.randint(3, 4),
                             ),
