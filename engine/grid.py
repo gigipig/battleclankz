@@ -35,6 +35,7 @@ class TileState(IntEnum):
     CHEST = 4
     UNKNOWN = 5  # tracking grid only
     SHIELDED = 6  # internal: shield absorbed the hit (not stored in grid)
+    DAMAGED = 7  # tracking grid only — shield absorbed a hit, can re-shoot to destroy
 
 
 GRID_SIZE = 10

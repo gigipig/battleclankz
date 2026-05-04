@@ -881,6 +881,8 @@ class BattleRenderer:
                         self._draw_hit_marker(screen, rect)
                     elif tile == TileState.MISS:
                         self._draw_miss_marker(screen, rect)
+                    elif tile == TileState.DAMAGED:
+                        self._draw_damaged_marker(screen, rect)
                     elif tile == TileState.UNKNOWN:
                         if (col, row) in self._revealed_segments:
                             self._draw_revealed_hint(screen, rect)
@@ -1055,6 +1057,21 @@ class BattleRenderer:
         cx, cy = rect.center
         r = max(5, rect.w // 4)
         pygame.draw.circle(screen, th.ACCENT_CYAN, (cx, cy), r, 2)
+
+    def _draw_damaged_marker(self, screen: pygame.Surface, rect: pygame.Rect) -> None:
+        """Shield-absorbed marker: a cracked shield ring. Reads as
+        "you struck this tile but a shield held — try again." Uses
+        SHIELD_BLUE so it parses distinctly from pink hits / cyan misses.
+        """
+        cx, cy = rect.center
+        r = max(6, rect.w // 3)
+        pygame.draw.circle(screen, th.SHIELD_BLUE, (cx, cy), r, 2)
+        pygame.draw.circle(screen, th.SHIELD_BLUE, (cx, cy), r - 4, 1)
+        # Crack slash across the ring.
+        pygame.draw.line(
+            screen, th.ACCENT_GOLD,
+            (cx - r + 1, cy + r - 2), (cx + r - 2, cy - r + 1), 2,
+        )
 
     def _draw_revealed_hint(self, screen: pygame.Surface, rect: pygame.Rect) -> None:
         """Faint ship-segment hint on Oracle-revealed tracking tiles.

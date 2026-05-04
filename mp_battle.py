@@ -868,11 +868,15 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
     # --- Match loop ---
     while True:
         _reset_round(server, client, local_id, opponent_id)
-        state["stats"] = {"shots": 0, "hits": 0, "sunk": 0}
-        state["streak"] = {
+        # In-place reset: handler_ctx holds references to these dicts.
+        # Reassigning the keys would orphan the handler from the new dict.
+        state["stats"].clear()
+        state["stats"].update({"shots": 0, "hits": 0, "sunk": 0})
+        state["streak"].clear()
+        state["streak"].update({
             local_id: {"miss_since_sink": 0, "mult": 1.0},
             opponent_id: {"miss_since_sink": 0, "mult": 1.0},
-        }
+        })
         state["my_turn"] = my_turn_first
         state["battle_over"] = False
         state["i_won"] = False

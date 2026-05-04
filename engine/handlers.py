@@ -221,6 +221,24 @@ def make_on_shot(ctx: HandlerContext) -> Callable[[ShotFired], None]:
                     ctx.on_taunt("sunk" if event.sunk_ship else "hit")
                 else:
                     ctx.on_taunt("player_sunk" if event.sunk_ship else "player_hit")
+        elif event.damaged:
+            # Shielded: shield absorbed but tile is now DAMAGED. Plays
+            # the shield-absorb SFX (no splash) and shows a distinct log
+            # line so the player knows to come back and finish it off.
+            ctx.audio.play_delayed("shield_absorb", random.randint(sfx_lo, sfx_hi))
+            ctx.renderer.spawn_effect(
+                "splash", event.x, event.y, which, 350, delay_ms=vfx_delay,
+            )
+            who = "You" if is_local_shot else shooter_name
+            verb = "damage" if is_local_shot else "damages"
+            ctx.renderer.add_message(
+                f"{who} {verb} a shielded tile at {coord} — strike it again to destroy!",
+                (96, 165, 250),
+            )
+            # Shield breaks the streak the same way a miss does — no
+            # ship was sunk this shot.
+            sk["miss_since_sink"] += 1
+            sk["mult"] = 1.0
         else:
             ctx.audio.play_delayed(
                 random.choice(MISS_SFX_POOL),

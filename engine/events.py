@@ -217,6 +217,10 @@ class ShotFired(Event):
     # fleet metadata — important for MP / server-auth where the shooter
     # doesn't have authoritative access to the target's ship lengths.
     length: int = 0
+    # True when a shield absorbed the shot — the tile is "damaged" but
+    # not destroyed. Renderer paints DAMAGED on the shooter's tracking;
+    # next shot at the same tile resolves normally (likely a HIT).
+    damaged: bool = False
 
 
 @register_event

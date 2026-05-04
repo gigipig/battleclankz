@@ -78,7 +78,18 @@ def _replay_ship_placed(world: World, event: ShipPlaced) -> None:
 def _replay_shot(world: World, event: ShotFired) -> None:
     """A shot resolved server-side. The server's action wrote two tiles:
     the target's grid.own (HIT/MISS) and the shooter's grid.tracking
-    (HIT/MISS). Mirror both onto the view world."""
+    (HIT/MISS/DAMAGED). Mirror both onto the view world.
+
+    Damaged shots: shield absorbed the hit. Tracking shows DAMAGED;
+    target's own grid stays SHIP (the ship is intact, just shield drained)."""
+    if event.damaged:
+        shooter_fleet = world.get_component(event.shooter_id, Fleet)
+        if shooter_fleet is not None and _in_bounds(
+            shooter_fleet.grid.tracking, event.x, event.y,
+        ):
+            shooter_fleet.grid.tracking[event.y][event.x] = TileState.DAMAGED
+        return
+
     tile = TileState.HIT if event.hit else TileState.MISS
 
     target_fleet = world.get_component(event.target_id, Fleet)

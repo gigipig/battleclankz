@@ -451,9 +451,13 @@ class ShootAction(Action):
         target_grid = target_fleet.grid
         shooter_grid = shooter_fleet.grid
 
-        # Validate: haven't shot here before
+        # Validate: haven't shot here before. DAMAGED is allowed — the
+        # first shot scratched a shield; the shooter can come back and
+        # finish the tile off on a later turn.
         from engine.grid import TileState
-        if shooter_grid.tracking[self.y][self.x] != TileState.UNKNOWN:
+        if shooter_grid.tracking[self.y][self.x] not in (
+            TileState.UNKNOWN, TileState.DAMAGED,
+        ):
             return ActionResult.failure("Already shot here")
 
         # Fire the shot
@@ -462,9 +466,11 @@ class ShootAction(Action):
         if result == TileState.UNKNOWN:
             return ActionResult.failure("Invalid shot")
 
-        # Shield absorbed — attacker sees a "miss" but tracking stays
-        # UNKNOWN so they can re-shoot this tile later.
+        # Shield absorbed — paint DAMAGED on the shooter's tracking and
+        # end their turn (extra_turn=False). The next shot at this tile
+        # finds shield depleted and resolves normally.
         if result == TileState.SHIELDED:
+            shooter_grid.tracking[self.y][self.x] = TileState.DAMAGED
             bus.emit(ShotFired(
                 shooter_id=self.entity_id,
                 target_id=self.target_id,
@@ -472,14 +478,16 @@ class ShootAction(Action):
                 hit=False,
                 sunk_ship="",
                 length=0,
+                damaged=True,
             ))
             return ActionResult.success(
-                "Miss!",
+                "Shielded!",
                 hit=False,
                 sunk="",
                 extra_turn=False,
                 chest_found=False,
                 shielded=True,
+                damaged=True,
             )
 
         # Update shooter's tracking grid

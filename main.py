@@ -1337,8 +1337,13 @@ def main() -> None:
                         npc_turn_timer = rb.npc_turn_timer
                         coord_buffer = rb.coord_buffer
                         reward_gold = rb.reward_gold
-                        stats = rb.stats
-                        streak = rb.streak
+                        # In-place reset: handler_ctx (registered once on
+                        # the view bus) holds references to these dicts.
+                        # Rebinding the locals would orphan that handler.
+                        stats.clear()
+                        stats.update(_fresh_stats())
+                        streak.clear()
+                        streak.update(_fresh_streak(player_id, npc_id))
 
                         states.replace(State.PLACEMENT)
                         audio.play_music("assets/music/battle/oriath_dock.mp3")

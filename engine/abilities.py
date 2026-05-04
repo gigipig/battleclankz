@@ -39,10 +39,24 @@ def _fire_at_tile(
     """Fire a single shot at (x,y). Returns (hit, sunk_name, chest_found)."""
     if not target_grid.in_bounds(x, y):
         return False, None, False
-    if shooter_grid.tracking[y][x] != TileState.UNKNOWN:
+    # Allow re-firing on DAMAGED — area weapons that catch a previously
+    # shielded tile finish it off the same way a manual second shot would.
+    if shooter_grid.tracking[y][x] not in (TileState.UNKNOWN, TileState.DAMAGED):
         return False, None, False  # already shot
     result, sunk, chest_found = target_grid.receive_shot(x, y)
-    if result == TileState.UNKNOWN or result == TileState.SHIELDED:
+    if result == TileState.UNKNOWN:
+        return False, None, False
+    if result == TileState.SHIELDED:
+        shooter_grid.tracking[y][x] = TileState.DAMAGED
+        bus.emit(ShotFired(
+            shooter_id=shooter_id,
+            target_id=target_id,
+            x=x, y=y,
+            hit=False,
+            sunk_ship="",
+            length=0,
+            damaged=True,
+        ))
         return False, None, False
     shooter_grid.tracking[y][x] = result
     is_hit = result == TileState.HIT
