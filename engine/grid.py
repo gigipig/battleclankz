@@ -92,6 +92,29 @@ def load_ship_templates(path: str | None = None) -> list[ShipTemplate]:
     ]
 
 
+def starting_roster(templates: list[ShipTemplate]) -> list[ShipTemplate]:
+    """The starting MP fleet roster: just the largest ship (Carrier, 5).
+
+    First template in ``data/ships.json`` is the Carrier — the rest of
+    the standard fleet is earned by winning encounters in the lobby.
+    """
+    return [templates[0]] if templates else []
+
+
+def templates_for(world, entity_id: int) -> list[ShipTemplate]:
+    """Return the ship list to seed placement for ``entity_id``.
+
+    If the entity has a ``FleetRoster`` component (MP players), use it.
+    Otherwise fall back to the world's global ``ship_templates``
+    resource (solo, lobby NPCs without per-entity rosters, etc).
+    """
+    from entities.components import FleetRoster
+    roster = world.get_component(entity_id, FleetRoster)
+    if roster is not None and roster.ships:
+        return list(roster.ships)
+    return world.get_resource("ship_templates") or []
+
+
 class BattleGrid:
     """One player's battle grid — owns their ships and tracks shots."""
 

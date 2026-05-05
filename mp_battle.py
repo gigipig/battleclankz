@@ -50,9 +50,10 @@ import pygame
 
 from engine import data_loader
 from engine.actions import (
-    BuyAction, MoveShipAction, PlaceChestAction, PlaceShipAction,
-    RepairAction, RerollShopAction, RevealShipAction, SellAction,
-    ShieldAction, ShieldAllAction, SignalReadyAction, UseWeaponAction,
+    BuyAction, EndTurnAction, MoveShipAction, PlaceChestAction,
+    PlaceShipAction, RepairAction, RerollShopAction, RevealShipAction,
+    SellAction, ShieldAction, ShieldAllAction, SignalReadyAction,
+    UseWeaponAction,
 )
 from engine.audio import MUSIC_END_EVENT, load_all_audio
 from engine.battle_renderer import BattleRenderer
@@ -61,18 +62,21 @@ from engine.events import (
     AllShipsPlaced, BattleOver, ChestRevealed, MissesCleared,
     PhaseChanged, ShipRevealed, ShotFired, TurnChanged,
 )
-from engine.grid import BattleGrid, TileState, load_ship_templates
+from engine.grid import (
+    BattleGrid, TileState, load_ship_templates, starting_roster,
+)
 from engine.handlers import (
     HandlerContext, make_on_battle_over, make_on_chest,
     make_on_misses_cleared, make_on_ship_revealed, make_on_shot,
 )
+from engine.input import handle_battle_input
 from engine.items import (
     Currency, Inventory, get_shop_items, load_item_catalog,
 )
 from engine.server import Server
 from engine.transport import TCPConnection, make_local_pair
 
-from entities.components import Fleet, Name, Player
+from entities.components import Fleet, FleetRoster, Name, Player
 
 from network import protocol
 from network.peer import (
@@ -132,8 +136,14 @@ def _build_server(my_name: str, opp_name: str, templates: list,
     server.engine.world.add_component(host_id, Player())
     server.engine.world.add_component(host_id, Name(name=my_name))
     server.engine.world.add_component(host_id, Fleet(grid=BattleGrid()))
+    server.engine.world.add_component(
+        host_id, FleetRoster(ships=starting_roster(templates)),
+    )
     server.engine.world.add_component(joiner_id, Name(name=opp_name))
     server.engine.world.add_component(joiner_id, Fleet(grid=BattleGrid()))
+    server.engine.world.add_component(
+        joiner_id, FleetRoster(ships=starting_roster(templates)),
+    )
 
     host_conn_server, host_conn_client = make_local_pair()
     server.add_player(host_conn_server, host_id)
@@ -161,11 +171,17 @@ def _build_client_view(client: Client, my_name: str, opp_name: str,
     client.view.world.add_component(local_id, Player())
     client.view.world.add_component(local_id, Name(name=my_name))
     client.view.world.add_component(local_id, Fleet(grid=BattleGrid()))
+    client.view.world.add_component(
+        local_id, FleetRoster(ships=starting_roster(templates)),
+    )
     client.view.world.add_component(local_id, Inventory())
     client.view.world.add_component(local_id, Currency())
 
     client.view.world.add_component(opponent_id, Name(name=opp_name))
     client.view.world.add_component(opponent_id, Fleet(grid=BattleGrid()))
+    client.view.world.add_component(
+        opponent_id, FleetRoster(ships=starting_roster(templates)),
+    )
 
 
 def _reset_round(server: Optional[Server], client: Client,
@@ -194,11 +210,24 @@ def _run_placement(client: Client, server: Optional[Server], peer: Peer,
                    templates: list, local_id: int, state: dict,
                    audio) -> bool:
     """Local placement loop. Sends PlaceShipAction to server; transitions
-    when server emits AllShipsPlaced."""
+    when server emits AllShipsPlaced.
+
+    ``templates`` is the fallback list (the standard 5 ships) — actual
+    placement uses this player's ``FleetRoster`` if present so the
+    progression rule (win → +1 ship; loss → reset to Carrier) shapes
+    each round's placement.
+    """
     fleet = client.view.world.get_component(local_id, Fleet)
     if fleet is None:
         return False
     grid = fleet.grid
+
+    # Resolve the per-round ship list from the player's persistent
+    # roster. Server-side validation in PlaceShipAction.execute uses the
+    # same resolver (engine.grid.templates_for), so view + auth agree.
+    roster_comp = client.view.world.get_component(local_id, FleetRoster)
+    templates = list(roster_comp.ships) if (
+        roster_comp and roster_comp.ships) else templates
 
     state["all_placed"] = False
     one_shot_listener = client.view.bus.on(
@@ -391,68 +420,87 @@ def _run_battle(client: Client, server: Optional[Server], peer: Peer,
         enemy_left = max(0, len(templates) - sunk_count)
 
         # --- Input: selection any time, use only on local turn ---
+        # Shared handler returns (shot, own_click, key_action). MP-side
+        # gating: if it's not our turn or we're awaiting an ack, drop
+        # the grid clicks (selection-only key_actions still apply).
+        shot, own_click, key_action = handle_battle_input(renderer)
+        if key_action == "quit":
+            return None
+
         enemy_click: Optional[tuple[int, int]] = None
-        own_click: Optional[tuple[int, int]] = None
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                return None
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    return None
-                if pygame.K_1 <= event.key <= pygame.K_8:
-                    idx = event.key - pygame.K_1
-                    if (inventory is not None and idx < len(inventory.slots)
-                            and inventory.slots[idx] is not None):
-                        selected_weapon = inventory.slots[idx]
-                        renderer.add_message(
-                            f"Selected: {selected_weapon.name}",
-                            selected_weapon.color,
-                        )
-                elif event.key == pygame.K_q:
-                    if selected_weapon is not None:
-                        renderer.add_message(
-                            "Selected: Standard Shot", (150, 180, 210),
-                        )
-                    selected_weapon = None
-            elif (event.type == pygame.MOUSEBUTTONDOWN
-                    and event.button == 1):
-                iidx = renderer.inventory_slot_at(event.pos[0], event.pos[1])
-                if iidx is not None and inventory is not None:
-                    if (iidx < len(inventory.slots)
-                            and inventory.slots[iidx] is not None):
-                        selected_weapon = inventory.slots[iidx]
-                        renderer.add_message(
-                            f"Selected: {selected_weapon.name}",
-                            selected_weapon.color,
-                        )
-                    continue
-                pidx = renderer.powerup_slot_at(event.pos[0], event.pos[1])
-                if pidx is not None and inventory is not None:
-                    powerups = [
-                        s for s in inventory.slots
-                        if s is not None and not s.is_weapon
-                    ]
-                    if pidx < len(powerups):
-                        selected_weapon = powerups[pidx]
-                        renderer.add_message(
-                            f"Selected: {selected_weapon.name}",
-                            selected_weapon.color,
-                        )
-                    continue
-                if not state["my_turn"] or awaiting_action:
-                    continue
-                gc_top = renderer.screen_to_grid(
-                    event.pos[0], event.pos[1], "top",
+        if shot is not None and state["my_turn"] and not awaiting_action:
+            sx, sy = shot
+            if grid.tracking[sy][sx] == TileState.UNKNOWN:
+                enemy_click = shot
+        if own_click is not None and (not state["my_turn"] or awaiting_action):
+            own_click = None
+
+        # Dispatch key_action — selection any time, end-turn / button
+        # actions gated on my_turn.
+        if key_action == "item_clear":
+            if selected_weapon is not None:
+                renderer.add_message(
+                    "Selected: Standard Shot", (150, 180, 210),
                 )
-                if gc_top is not None:
-                    if grid.tracking[gc_top[1]][gc_top[0]] == TileState.UNKNOWN:
-                        enemy_click = gc_top
-                    continue
-                gc_bot = renderer.screen_to_grid(
-                    event.pos[0], event.pos[1], "bottom",
+            selected_weapon = None
+        elif key_action and key_action.startswith("item_"):
+            idx = int(key_action.split("_")[1])
+            if (inventory is not None and idx < len(inventory.slots)
+                    and inventory.slots[idx] is not None):
+                selected_weapon = inventory.slots[idx]
+                renderer.add_message(
+                    f"Selected: {selected_weapon.name}",
+                    selected_weapon.color,
                 )
-                if gc_bot is not None:
-                    own_click = gc_bot
+        elif key_action and key_action.startswith("powerup_"):
+            pidx = int(key_action.split("_")[1])
+            if inventory is not None:
+                powerups = [
+                    s for s in inventory.slots
+                    if s is not None and not s.is_weapon
+                ]
+                if pidx < len(powerups):
+                    selected_weapon = powerups[pidx]
+                    renderer.add_message(
+                        f"Selected: {selected_weapon.name}",
+                        selected_weapon.color,
+                    )
+        elif key_action == "btn_powerup":
+            if inventory is not None:
+                powerups = [
+                    s for s in inventory.slots
+                    if s is not None and not s.is_weapon
+                ]
+                if powerups:
+                    selected_weapon = powerups[0]
+                    renderer.add_message(
+                        f"Selected: {selected_weapon.name}",
+                        selected_weapon.color,
+                    )
+                else:
+                    renderer.add_message(
+                        "No power-ups available.", (200, 150, 50),
+                    )
+        elif key_action == "btn_end_turn":
+            if state["my_turn"] and not awaiting_action:
+                client.send_action(EndTurnAction(entity_id=local_id))
+                renderer.add_message("Turn passed.", (200, 180, 80))
+                selected_weapon = None
+                awaiting_action = True
+        elif key_action == "btn_retreat":
+            renderer.add_message(
+                "RETREAT not yet implemented.", (200, 150, 50),
+            )
+        elif key_action == "btn_options":
+            renderer.add_message(
+                "Options menu coming soon.", (150, 180, 210),
+            )
+        elif key_action in ("discard",) or (
+                key_action and key_action.startswith("discard_")):
+            renderer.add_message(
+                "Discard not yet supported in multiplayer.",
+                (200, 150, 50),
+            )
 
         # --- Powerup on own grid (Shield / ShieldAll / Repair / Move) ---
         if (own_click is not None and selected_weapon is not None
@@ -578,6 +626,11 @@ def _run_shop(client: Client, server: Optional[Server], peer: Peer,
     """Local shop loop. SPACE → SignalReadyAction → server tallies and
     emits PhaseChanged(phase='placement') when both ready."""
     clock = pygame.time.Clock()
+
+    # Shop music — solo uses the same file directly. play_music is a
+    # no-op when the requested track is already current, so calling it
+    # repeatedly is fine.
+    audio.play_music("assets/music/shop.ogg")
 
     # Roll a fresh shop locally — each peer's offerings are private.
     shop = get_shop_items(random.randint(3, 4))
@@ -903,13 +956,16 @@ def run_multiplayer(role: str, host_addr: Optional[str] = None,
 
         renderer.render_game_over(screen, won, stats=state["stats"])
         time.sleep(1.6)
-        audio.play_battle_music()
 
         cont = _run_shop(client, server, peer, renderer, screen,
                          local_id, state, audio)
         if cont is None:
             client.close()
             return 0
+
+        # Both players signalled ready — next round starts in placement.
+        # Switch back to battle music for placement + the upcoming fight.
+        audio.play_battle_music()
 
         my_turn_first = not my_turn_first
 

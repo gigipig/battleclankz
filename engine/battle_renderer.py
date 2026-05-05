@@ -768,7 +768,6 @@ class BattleRenderer:
         mouse_pos: tuple[int, int] = (0, 0),
         awaiting_target: bool = False,
         turn_number: int = 1,
-        coord_buffer: str = "",
     ) -> None:
         self._draw_background(screen)
 
@@ -811,7 +810,7 @@ class BattleRenderer:
 
         # ---- Bottom action bar ----
         self._draw_bottom_bar(
-            screen, player_grid, coord_buffer, awaiting_target, selected_item,
+            screen, player_grid, awaiting_target, selected_item,
         )
 
         # ---- Tooltip on hover ----
@@ -1447,7 +1446,6 @@ class BattleRenderer:
         self,
         screen: pygame.Surface,
         own_grid: BattleGrid,
-        coord_buffer: str,
         awaiting_target: bool,
         selected_item,
     ) -> None:
@@ -1456,15 +1454,15 @@ class BattleRenderer:
         cmd = th.draw_panel(screen, self.layout.command_panel, title="COMMAND",
                             accent=th.ACCENT_PINK)
         instr = th.Fonts.mono_small.render(
-            "TARGET [A-J] [1-10]", True, th.TEXT_DIM,
+            "CLICK TO TARGET", True, th.TEXT_DIM,
         )
         screen.blit(instr, (cmd.x + 8, cmd.y + 6))
-        # Typed buffer (with caret)
-        buf_txt = (coord_buffer or "").upper()
-        if not buf_txt:
-            buf_txt = "_"
-        buf_surf = th.Fonts.big.render(buf_txt, True, th.ACCENT_PINK)
-        screen.blit(buf_surf, (cmd.x + 8, cmd.y + 22))
+        sel_txt = (selected_item.name if selected_item is not None
+                   else "STANDARD SHOT").upper()
+        sel_color = (selected_item.color if selected_item is not None
+                     else th.ACCENT_CYAN)
+        sel_surf = th.Fonts.big.render(sel_txt, True, sel_color)
+        screen.blit(sel_surf, (cmd.x + 8, cmd.y + 22))
 
         # HEALTH
         hp = th.draw_panel(screen, self.layout.health_panel, title="HEALTH",

@@ -285,7 +285,6 @@ class BattleReset:
     player_won: bool = False
     selected_weapon: Item | None = None
     npc_turn_timer: int = 0
-    coord_buffer: str = ""
     reward_gold: int = 0
     stats: dict = field(default_factory=_fresh_stats)
     streak: dict = field(default_factory=dict)
@@ -360,152 +359,7 @@ def handle_placement(
 # Battle phase input
 # ---------------------------------------------------------------------------
 
-def handle_battle_input(
-    renderer: BattleRenderer,
-    coord_buffer: str,
-) -> tuple[tuple[int, int] | None, tuple[int, int] | None, str | None, str]:
-    """Process all battle events.
-
-    Returns (shot_coords, own_click_coords, key_action, new_coord_buffer).
-
-    shot_coords: left-click on the enemy (top) grid OR a confirmed typed coord.
-    own_click_coords: left-click on your own (bottom) grid — used to target powerups.
-    key_action:
-      'item_0'...'item_7' — select inventory slot
-      'item_clear'        — clear selection
-      'discard'           — discard selected item
-      'discard_<n>'       — right-click inventory slot
-      'powerup_<n>'       — click a powerup-strip slot
-      'btn_end_turn' / 'btn_powerup' / 'btn_retreat' / 'btn_options'
-    new_coord_buffer: command-console buffer after this frame's input
-      (e.g. "B", "B7"). Cleared on Enter/Esc/space.
-    """
-    shot = None
-    own_click = None
-    key_action = None
-    buf = coord_buffer or ""
-
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            raise SystemExit()
-
-        if event.type == pygame.VIDEORESIZE:
-            renderer.on_resize(event.w, event.h)
-            continue
-
-        if event.type == pygame.KEYDOWN:
-            if event.key == pygame.K_ESCAPE:
-                # Esc clears typed coord first; quits if buffer was already empty.
-                if buf:
-                    buf = ""
-                    continue
-                raise SystemExit()
-            if event.key == pygame.K_BACKSPACE:
-                buf = buf[:-1]
-                continue
-            if event.key == pygame.K_RETURN:
-                # Try to commit the typed coordinate as a shot on the enemy grid.
-                coords = _parse_coord(buf)
-                if coords is not None:
-                    shot = coords
-                else:
-                    key_action = "btn_end_turn"
-                buf = ""
-                continue
-            # Letter A-J → coord column
-            if pygame.K_a <= event.key <= pygame.K_j and not (event.mod & pygame.KMOD_CTRL):
-                # Don't conflict with item hotkeys (1-8) or shortcuts. Letters
-                # only feed the buffer if the first char slot is empty.
-                if not buf or not buf[0].isalpha():
-                    buf = chr(ord("A") + (event.key - pygame.K_a)) + buf[1:]
-                else:
-                    buf = chr(ord("A") + (event.key - pygame.K_a)) + buf[1:]
-                continue
-            # Digits 1-9 → row digit when typing a coord, OR inventory hotkey when buffer empty.
-            if pygame.K_1 <= event.key <= pygame.K_9:
-                digit = event.key - pygame.K_0
-                if buf and buf[0].isalpha():
-                    # Append digit; wait for Enter to commit (so B10 works).
-                    new_buf = buf + str(digit)
-                    if len(new_buf) <= 3:
-                        buf = new_buf
-                    continue
-                # Empty buffer → inventory hotkey for slots 1..INVENTORY_SIZE.
-                if 1 <= digit <= min(INVENTORY_SIZE, 9):
-                    key_action = f"item_{digit - 1}"
-                    continue
-            if event.key == pygame.K_0:
-                # 0 only meaningful as the second digit of "10" inside a coord.
-                if buf and buf[0].isalpha() and len(buf) == 2 and buf[1] == "1":
-                    buf = buf + "0"
-                continue
-            if event.key == pygame.K_q:
-                key_action = "item_clear"
-                buf = ""
-            elif event.key == pygame.K_x:
-                key_action = "discard"
-                buf = ""
-            elif event.key == pygame.K_p:
-                key_action = "btn_powerup"
-                buf = ""
-            elif event.key == pygame.K_r:
-                key_action = "btn_retreat"
-                buf = ""
-            elif event.key == pygame.K_TAB:
-                key_action = "btn_options"
-                buf = ""
-
-        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            mx, my = event.pos
-            # Buttons first — they overlap the grid only at extreme small sizes.
-            btn = renderer.button_at(mx, my)
-            if btn is not None:
-                key_action = f"btn_{btn}"
-                continue
-            # Powerup strip click
-            pidx = renderer.powerup_slot_at(mx, my)
-            if pidx is not None:
-                key_action = f"powerup_{pidx}"
-                continue
-            # Inventory slot click → select
-            iidx = renderer.inventory_slot_at(mx, my)
-            if iidx is not None:
-                key_action = f"item_{iidx}"
-                continue
-
-            grid_side = renderer.which_grid(mx, my)
-            if grid_side == "top":
-                coords = renderer.screen_to_grid(mx, my, "top")
-                if coords is not None:
-                    shot = coords
-            elif grid_side == "bottom":
-                coords = renderer.screen_to_grid(mx, my, "bottom")
-                if coords is not None:
-                    own_click = coords
-
-        # Right-click inventory slot — discard
-        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
-            iidx = renderer.inventory_slot_at(*event.pos)
-            if iidx is not None:
-                key_action = f"discard_{iidx}"
-
-    return shot, own_click, key_action, buf
-
-
-def _parse_coord(buf: str) -> tuple[int, int] | None:
-    """Parse a typed coord like 'B7' or 'A10' into (col, row). None if invalid."""
-    if not buf or len(buf) < 2:
-        return None
-    letter = buf[0].upper()
-    if not ("A" <= letter <= "J"):
-        return None
-    try:
-        row = int(buf[1:])
-    except ValueError:
-        return None
-    if not (1 <= row <= 10):
-        return None
-    return ord(letter) - ord("A"), row - 1
+from engine.input import handle_battle_input  # re-export for tests/back-compat
 
 
 # ---------------------------------------------------------------------------
@@ -580,9 +434,6 @@ def main() -> None:
 
     # NPC turn delay
     npc_turn_timer: int = 0  # ms remaining before NPC fires
-
-    # Typed-coordinate buffer for the COMMAND CONSOLE panel ("B7\n" → shoot)
-    coord_buffer: str = ""
 
     # Reward/shop state
     reward_choices: list[Item] = []
@@ -803,33 +654,25 @@ def main() -> None:
         elif states.current == State.PLAYING:
             if is_player_turn and not battle_over:
                 cursor_grid = renderer.screen_to_grid(mx, my, "top")
-                shot, own_click, key_action, coord_buffer = handle_battle_input(
-                    renderer, coord_buffer,
-                )
+                shot, own_click, key_action = handle_battle_input(renderer)
+
+                if key_action == "quit":
+                    raise SystemExit()
 
                 # New action-bar buttons
                 if key_action == "btn_end_turn":
-                    # Manual end-turn: forfeit the rest of the turn. If the
-                    # player typed a coord but didn't commit, give them a hint
-                    # rather than wasting it.
-                    if coord_buffer:
-                        renderer.add_message(
-                            f"Press Enter to commit {coord_buffer.upper()}, or click END TURN again to forfeit.",
-                            (200, 180, 80),
-                        )
-                        coord_buffer = ""  # let next press actually forfeit
-                    else:
-                        # EndTurnAction is purely a "pass" signal; doesn't
-                        # mutate world state. Apply on view to log it,
-                        # then manually flip turn (no TurnChanged event
-                        # since EndTurn isn't a Shoot/UseWeapon).
-                        ar, _ = client.view.apply(
-                            EndTurnAction(entity_id=player_id),
-                        )
-                        renderer.add_message(ar.message, (200, 180, 80))
-                        is_player_turn = False
-                        npc_turn_timer = NPC_TURN_DELAY_MS
-                        selected_weapon = None
+                    # Manual end-turn: forfeit the rest of the turn.
+                    # EndTurnAction is purely a "pass" signal; doesn't
+                    # mutate world state. Apply on view to log it,
+                    # then manually flip turn (no TurnChanged event
+                    # since EndTurn isn't a Shoot/UseWeapon).
+                    ar, _ = client.view.apply(
+                        EndTurnAction(entity_id=player_id),
+                    )
+                    renderer.add_message(ar.message, (200, 180, 80))
+                    is_player_turn = False
+                    npc_turn_timer = NPC_TURN_DELAY_MS
+                    selected_weapon = None
                 elif key_action == "btn_powerup":
                     # Auto-select first powerup in the strip if any.
                     powerups = [s for s in inventory.slots if s is not None and not s.is_weapon]
@@ -1054,7 +897,6 @@ def main() -> None:
                 mouse_pos=(mx, my),
                 awaiting_target=awaiting_target,
                 turn_number=(world.get_resource("turn") or 0) + 1,
-                coord_buffer=coord_buffer,
             )
 
         # ---------------------------------------------------------------
@@ -1134,7 +976,6 @@ def main() -> None:
                     player_won = rb.player_won
                     selected_weapon = rb.selected_weapon
                     npc_turn_timer = rb.npc_turn_timer
-                    coord_buffer = rb.coord_buffer
                     reward_gold = rb.reward_gold
                     stats = rb.stats
                     streak = rb.streak
@@ -1335,7 +1176,6 @@ def main() -> None:
                         player_won = rb.player_won
                         selected_weapon = rb.selected_weapon
                         npc_turn_timer = rb.npc_turn_timer
-                        coord_buffer = rb.coord_buffer
                         reward_gold = rb.reward_gold
                         # In-place reset: handler_ctx (registered once on
                         # the view bus) holds references to these dicts.

@@ -19,12 +19,15 @@ state after this event."
 from __future__ import annotations
 
 from engine.events import (
-    BattleOver, ChestRevealed, Event, MissesCleared, ShipPlaced, ShotFired,
+    BattleOver, ChestRevealed, Event, FleetRosterChanged, MissesCleared,
+    ShipMoved, ShipPlaced, ShotFired,
 )
-from engine.grid import TileState
+from engine.grid import ShipTemplate, TileState
 from engine.ecs import World
 
-from entities.components import Fleet
+from entities.components import (
+    Fleet, FleetRoster, Heading, SeaPosition, ShipPhysics,
+)
 
 
 def replay_event(world: World, event: Event) -> None:
@@ -39,6 +42,10 @@ def replay_event(world: World, event: Event) -> None:
         _replay_misses_cleared(world, event)
     elif isinstance(event, ShipPlaced):
         _replay_ship_placed(world, event)
+    elif isinstance(event, FleetRosterChanged):
+        _replay_fleet_roster_changed(world, event)
+    elif isinstance(event, ShipMoved):
+        _replay_ship_moved(world, event)
     # ChestRevealed, BattleOver, AllShipsPlaced, PowerupUsed,
     # TurnChanged, PhaseChanged don't mutate grid state — they're
     # informational. Audio + animation hooks listen on the bus.
@@ -129,6 +136,63 @@ def _replay_misses_cleared(world: World, event: MissesCleared) -> None:
             grid.own[y][x] = TileState.WATER
         if grid.tracking[y][x] == TileState.MISS:
             grid.tracking[y][x] = TileState.UNKNOWN
+
+
+def _replay_fleet_roster_changed(
+    world: World, event: FleetRosterChanged,
+) -> None:
+    """Sync the view-side ``FleetRoster`` after a server-side mutation.
+
+    JSON round-trips ``ShipTemplate.color`` from tuple → list, so coerce
+    back to tuple here — placement/rendering treat it as an RGB tuple.
+    """
+    new_ships = [
+        ShipTemplate(
+            ship_id=d["ship_id"],
+            name=d["name"],
+            length=d["length"],
+            color=tuple(d["color"]),
+        )
+        for d in event.ships
+    ]
+    roster = world.get_component(event.entity_id, FleetRoster)
+    if roster is None:
+        world.add_component(
+            event.entity_id, FleetRoster(ships=new_ships),
+        )
+    else:
+        roster.ships = new_ships
+
+
+def _replay_ship_moved(world: World, event: ShipMoved) -> None:
+    """Snap a ship's view-side pose to the server's authoritative state.
+
+    If the entity has the sea-physics components, update them in place;
+    otherwise add fresh ones (covers the "first ShipMoved arrives
+    before the entity was created locally" race — mostly theoretical
+    in LAN, but cheap to handle).
+    """
+    pos = world.get_component(event.entity_id, SeaPosition)
+    if pos is None:
+        world.add_component(event.entity_id, SeaPosition(x=event.x, y=event.y))
+    else:
+        pos.x, pos.y = event.x, event.y
+
+    heading = world.get_component(event.entity_id, Heading)
+    if heading is None:
+        world.add_component(event.entity_id, Heading(angle=event.angle))
+    else:
+        heading.angle = event.angle
+
+    phys = world.get_component(event.entity_id, ShipPhysics)
+    if phys is None:
+        world.add_component(
+            event.entity_id,
+            ShipPhysics(speed=event.speed, target=event.target),
+        )
+    else:
+        phys.speed = event.speed
+        phys.target = event.target
 
 
 def _in_bounds(arr: list[list], x: int, y: int) -> bool:

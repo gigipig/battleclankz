@@ -122,6 +122,7 @@ class PlaceShipAction(Action):
 
     def execute(self, world: World, bus: EventBus) -> ActionResult:
         from engine.events import ShipPlaced
+        from engine.grid import templates_for
         from entities.components import Fleet
 
         fleet = world.get_component(self.entity_id, Fleet)
@@ -129,7 +130,9 @@ class PlaceShipAction(Action):
             return ActionResult.failure("Entity has no fleet")
 
         grid = fleet.grid
-        templates = world.get_resource("ship_templates")
+        # Roster-aware: MP players have a per-entity FleetRoster; solo
+        # falls back to the global ``ship_templates`` resource.
+        templates = templates_for(world, self.entity_id)
         if self.ship_index < 0 or self.ship_index >= len(templates):
             return ActionResult.failure("Invalid ship index")
 
@@ -773,4 +776,66 @@ class PlaceChestAction(Action):
         return ActionResult.success(
             f"Spawned {len(spawned)} chest(s).",
             count=len(spawned),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Open-ocean lobby — sailing actions
+# ---------------------------------------------------------------------------
+
+@register_action
+@dataclass
+class TurnShipAction(Action):
+    """Snap the actor's heading by one 45° quantum (left = -1, right = +1)
+    and apply the 80%-speed-loss turn penalty.
+
+    Used in the open-ocean lobby. The penalty is the design hook that
+    makes "going straight" rewarding — accelerate slowly, but high max
+    speed pays off if you commit to a heading.
+    """
+    direction: int = 1  # +1 = right/CW, -1 = left/CCW
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from engine.sea import apply_turn
+        from entities.components import Heading, ShipPhysics
+
+        if self.direction not in (-1, 1):
+            return ActionResult.failure("Turn direction must be ±1")
+        heading = world.get_component(self.entity_id, Heading)
+        phys = world.get_component(self.entity_id, ShipPhysics)
+        if heading is None or phys is None:
+            return ActionResult.failure("Entity isn't a sailing ship")
+        apply_turn(heading, phys, self.direction)
+        return ActionResult.success(
+            "Turned.",
+            angle=heading.angle, speed=phys.speed,
+        )
+
+
+@register_action
+@dataclass
+class SetThrottleAction(Action):
+    """Set the actor's target speed (signed: + forward, - reverse, 0 drift).
+
+    Clients send this on key press/release — the server clamps to the
+    ship's max_forward / max_reverse during the physics tick.
+    """
+    target: float = 0.0
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        from entities.components import ShipPhysics
+
+        phys = world.get_component(self.entity_id, ShipPhysics)
+        if phys is None:
+            return ActionResult.failure("Entity isn't a sailing ship")
+        # Clamp to the ship's own caps so the wire can't request silly
+        # values. The physics tick re-clamps too — this is just neat.
+        if self.target > phys.max_forward:
+            phys.target = phys.max_forward
+        elif self.target < phys.max_reverse:
+            phys.target = phys.max_reverse
+        else:
+            phys.target = float(self.target)
+        return ActionResult.success(
+            "Throttle set.", target=phys.target,
         )

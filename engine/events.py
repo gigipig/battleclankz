@@ -311,6 +311,46 @@ class ShipRevealed(Event):
 
 @register_event
 @dataclass
+class ShipMoved(Event):
+    """Open-ocean lobby — server broadcasts each ship's authoritative
+    pose every physics tick (or every Nth tick for bandwidth).
+
+    The fields are exactly what the view world's ``SeaPosition``,
+    ``Heading``, and ``ShipPhysics`` need to update — replay snaps to
+    the new values without interpolation. (Smoothing can land later as
+    a renderer-side concern; the wire stays simple.)
+    """
+    entity_id: int = 0
+    x: float = 0.0
+    y: float = 0.0
+    angle: float = 0.0
+    speed: float = 0.0
+    target: float = 0.0
+
+
+@register_event
+@dataclass
+class FleetRosterChanged(Event):
+    """Server tells a client their (or another player's) FleetRoster
+    changed — typically after a ``BattleOver`` mutation in MP.
+
+    ``ships`` is a list of serializable dicts (``ShipTemplate.__dict__``
+    shape: ``{ship_id, name, length, color}``). Replay-side rebuilds
+    them into ``ShipTemplate`` instances and overwrites the entity's
+    ``FleetRoster.ships``. Color tuples round-trip through JSON as
+    lists; the rebuild step coerces back to ``tuple``.
+
+    Broadcast to all clients so each side's view of every roster stays
+    synced — useful for the upcoming lobby where a sailing player's
+    ship-count badge needs to update when an off-screen encounter
+    finishes.
+    """
+    entity_id: int = 0
+    ships: list = field(default_factory=list)  # list[dict]
+
+
+@register_event
+@dataclass
 class MissesCleared(Event):
     """Movement or repair effect erased MISS markers from a fleet's view.
 
