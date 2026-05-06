@@ -837,7 +837,13 @@ class BattleRenderer:
         self._draw_powerups_panel(screen, inventory, selected_item)
         self._draw_inventory_panel(screen, inventory, selected_item)
         self._draw_weapon_panel(screen, selected_item)
-        self._draw_log_panel(screen)
+        weapon_line: str | None = None
+        if self.layout.bestui:
+            if selected_item is not None:
+                weapon_line = f"> {selected_item.name.upper()}"
+            elif awaiting_target:
+                weapon_line = "> STANDARD SHOT"
+        self._draw_log_panel(screen, weapon_line=weapon_line)
 
         # ---- Bottom action bar ----
         self._draw_bottom_bar(
@@ -881,10 +887,11 @@ class BattleRenderer:
 
         # Column letters above + row numbers left, both inside the panel.
         if labels:
+            label_color = th.ACCENT_CYAN if self.layout.bestui else th.ACCENT_CYAN_DIM
             for i in range(GRID_SIZE):
-                label = th.Fonts.mono_small.render(COLUMN_LABELS[i], True, th.ACCENT_CYAN_DIM)
+                label = th.Fonts.mono_small.render(COLUMN_LABELS[i], True, label_color)
                 screen.blit(label, (ox + i * cs + cs // 2 - label.get_width() // 2, oy - 14))
-                num = th.Fonts.mono_small.render(str(i + 1), True, th.ACCENT_CYAN_DIM)
+                num = th.Fonts.mono_small.render(str(i + 1), True, label_color)
                 screen.blit(num, (ox - 14, oy + i * cs + cs // 2 - num.get_height() // 2))
 
         # Pre-scale per-cell sprites if the overridden cs differs from the
@@ -1049,6 +1056,17 @@ class BattleRenderer:
             pygame.draw.polygon(shadow, (0, 0, 0, alpha), pts)
             screen.blit(shadow, (0, 0))
 
+    def _draw_glow_text(
+        self,
+        screen: pygame.Surface,
+        text: str,
+        pos: tuple[int, int],
+        color: tuple[int, int, int],
+        font: pygame.font.Font,
+        spread: int = 2,
+    ) -> None:
+        th.draw_glow_text(screen, text, pos, color, font, spread)
+
     def _draw_ship_segment(
         self,
         screen: pygame.Surface,
@@ -1189,48 +1207,38 @@ class BattleRenderer:
         rect = self.layout.npc_panel
 
         if self.layout.bestui:
-            title = self._enemy_name.upper() if self._enemy_name else "ENEMY"
-            inner = th.draw_panel(screen, rect, title=title, accent=th.ACCENT_PINK)
-            pad = 8
-            cy = inner.y + pad
+            pad = 10
+            NEON_RED = (255, 50, 50)
+            cy = rect.y + pad
 
-            # Portrait centred at top
-            portrait_size = min(64, inner.w - pad * 2)
-            if self._enemy_portrait and self._enemy_portrait in self._sprites:
-                portrait = pygame.transform.smoothscale(
-                    self._sprites[self._enemy_portrait], (portrait_size, portrait_size),
-                )
-                px = inner.x + (inner.w - portrait_size) // 2
-                screen.blit(portrait, (px, cy))
-                cy += portrait_size + 6
+            # Enemy name at top — word-wrap to fit panel width
+            if self._enemy_name:
+                font = th.Fonts.header
+                max_w = rect.w - pad * 2
+                words = self._enemy_name.upper().split()
+                lines: list[str] = []
+                cur = ""
+                for w in words:
+                    trial = (cur + " " + w).strip()
+                    if font.size(trial)[0] <= max_w:
+                        cur = trial
+                    else:
+                        if cur:
+                            lines.append(cur)
+                        cur = w
+                if cur:
+                    lines.append(cur)
+                for line in lines[:3]:
+                    self._draw_glow_text(screen, line, (rect.x + pad, cy), th.TEXT_DIM, font, spread=1)
+                    cy += font.size(line)[1] + 2
+                cy += 4  # small gap after name
 
-            # Gold
-            if currency is not None:
-                gx = inner.x + pad
-                gold_text = th.Fonts.body_bold.render(str(currency.gold), True, th.ACCENT_GOLD)
-                if "currency_gold" in self._sprites:
-                    gicon = pygame.transform.smoothscale(self._sprites["currency_gold"], (14, 14))
-                    screen.blit(gicon, (gx, cy))
-                    screen.blit(gold_text, (gx + 18, cy))
-                else:
-                    tag = th.Fonts.body_bold.render("◉", True, th.ACCENT_GOLD)
-                    screen.blit(tag, (gx, cy))
-                    screen.blit(gold_text, (gx + tag.get_width() + 4, cy))
-                if currency.liars_dice:
-                    dice = th.Fonts.body.render(f"×{currency.liars_dice}", True, th.TEXT_DIM)
-                    screen.blit(dice, (gx + 52, cy))
-                cy += 20
-
-            # Divider
-            pygame.draw.line(screen, th.PANEL_BORDER, (inner.x + 4, cy), (inner.right - 4, cy), 1)
-            cy += 6
-
-            # Ship counts
-            lx = inner.x + pad
-            screen.blit(th.Fonts.header.render("ENEMY SHIPS", True, th.ACCENT_PINK), (lx, cy))
-            screen.blit(th.Fonts.big.render(str(enemy_remaining), True, th.ACCENT_PINK), (lx, cy + 14))
-            screen.blit(th.Fonts.header.render("YOUR SHIPS", True, th.ACCENT_CYAN), (lx, cy + 38))
-            screen.blit(th.Fonts.big.render(str(own_remaining), True, th.ACCENT_CYAN), (lx, cy + 52))
+            # Enemy ship count
+            self._draw_glow_text(screen, "ENEMY", (rect.x + pad, cy), NEON_RED, th.Fonts.header)
+            self._draw_glow_text(screen, str(enemy_remaining), (rect.x + pad, cy + 14), NEON_RED, th.Fonts.big)
+            # Own ship count
+            self._draw_glow_text(screen, "YOU", (rect.x + pad, cy + 56), th.ACCENT_CYAN, th.Fonts.header)
+            self._draw_glow_text(screen, str(own_remaining), (rect.x + pad, cy + 70), th.ACCENT_CYAN, th.Fonts.big)
             return
 
         inner = th.draw_panel(screen, rect, title="NPC PROFILE", accent=th.ACCENT_PINK)
@@ -1314,6 +1322,10 @@ class BattleRenderer:
         inventory: "Inventory | None",
         selected_item: "Item | None",
     ) -> None:
+        if self.layout.bestui:
+            self._powerup_slot_rects = []
+            self._powerup_items = []
+            return
         rect = self.layout.powerups_panel
         inner = th.draw_panel(screen, rect, title="POWER-UPS", accent=th.ACCENT_PINK, icon="⚡")
 
@@ -1348,6 +1360,32 @@ class BattleRenderer:
         inventory: "Inventory | None",
         selected_item: "Item | None",
     ) -> None:
+        self._inv_slot_rects = []
+        self._inv_items: list[object | None] = []
+
+        if self.layout.bestui:
+            if inventory is None:
+                return
+            rect = self.layout.inventory_panel
+            cols, rows, gap, pad = 4, 2, 6, 8
+            avail_w = rect.w - pad * 2
+            avail_h = rect.h - pad * 2
+            slot_size = max(8, min(
+                (avail_w - gap * (cols - 1)) // cols,
+                (avail_h - gap * (rows - 1)) // rows,
+            ))
+            total_w = cols * slot_size + gap * (cols - 1)
+            total_h = rows * slot_size + gap * (rows - 1)
+            sx = rect.x + (rect.w - total_w) // 2
+            sy = rect.y + (rect.h - total_h) // 2
+            for i, slot in enumerate(inventory.slots[:cols * rows]):
+                r, c = i // cols, i % cols
+                slot_rect = pygame.Rect(sx + c * (slot_size + gap), sy + r * (slot_size + gap), slot_size, slot_size)
+                self._inv_slot_rects.append(slot_rect)
+                self._inv_items.append(slot)
+                self._draw_item_slot(screen, slot_rect, slot, selected_item, hotkey=str(i + 1))
+            return
+
         rect = self.layout.inventory_panel
         inner = th.draw_panel(
             screen, rect, title="INVENTORY", accent=th.ACCENT_PINK, icon="◆",
@@ -1356,8 +1394,6 @@ class BattleRenderer:
         sub = th.Fonts.mono_small.render("DRAG & SELECT", True, th.TEXT_DIM)
         screen.blit(sub, (inner.right - sub.get_width() - 8, inner.y + 2))
 
-        self._inv_slot_rects = []
-        self._inv_items: list[object | None] = []
         if inventory is None:
             return
 
@@ -1454,6 +1490,8 @@ class BattleRenderer:
             th.draw_corner_brackets(screen, rect, th.ACCENT_PINK, length=6, thickness=2)
 
     def _draw_weapon_panel(self, screen: pygame.Surface, selected_item) -> None:
+        if self.layout.bestui:
+            return
         rect = self.layout.weapon_panel
         inner = th.draw_panel(screen, rect, title="WEAPON SYSTEM", accent=th.ACCENT_PINK, icon="◎")
 
@@ -1504,8 +1542,29 @@ class BattleRenderer:
             screen.blit(font.render(line, True, th.TEXT_DIM),
                         (text_x, inner.y + pad + 16 + i * 14))
 
-    def _draw_log_panel(self, screen: pygame.Surface) -> None:
+    def _draw_log_panel(self, screen: pygame.Surface, weapon_line: str | None = None) -> None:
         rect = self.layout.log_panel
+
+        if self.layout.bestui:
+            NEON_GREEN = (0, 255, 128)
+            pad_left = rect.x + int(rect.w * 0.15)  # 15% indent from left edge
+            pad_top, line_h = 8, 15
+            avail_w = rect.right - pad_left - 6
+            max_lines = max(1, (rect.h - pad_top * 2) // line_h)
+            msgs: list[tuple[str, tuple[int, int, int]]] = list(self.messages)
+            if weapon_line:
+                msgs = msgs + [(weapon_line, NEON_GREEN)]
+            for i, (text, _) in enumerate(msgs[-max_lines:]):
+                font = th.Fonts.mono_small
+                t = text
+                while font.size(t)[0] > avail_w and len(t) > 4:
+                    t = t[:-1]
+                if t != text:
+                    t = t[:-1] + "…"
+                self._draw_glow_text(screen, t, (pad_left, rect.y + pad_top + i * line_h),
+                                     NEON_GREEN, font, spread=2)
+            return
+
         inner = th.draw_panel(screen, rect, title="BATTLE LOG", accent=th.ACCENT_PINK, icon="≡")
         pad = 8
         line_h = 14
@@ -1566,18 +1625,13 @@ class BattleRenderer:
 >>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
 
         if self.layout.bestui:
-            # Ships remaining in place of health / shields.
-            own_rem = own_grid.ships_remaining() if own_grid else 0
-            hp = th.draw_panel(screen, self.layout.health_panel, title="ENEMY",
-                               accent=th.ACCENT_PINK)
-            e_surf = th.Fonts.big.render(str(enemy_remaining), True, th.ACCENT_PINK)
-            screen.blit(e_surf, (hp.centerx - e_surf.get_width() // 2,
-                                 hp.centery - e_surf.get_height() // 2))
-            sh = th.draw_panel(screen, self.layout.shields_panel, title="YOURS",
-                               accent=th.ACCENT_CYAN)
-            y_surf = th.Fonts.big.render(str(own_rem), True, th.ACCENT_CYAN)
-            screen.blit(y_surf, (sh.centerx - y_surf.get_width() // 2,
-                                 sh.centery - y_surf.get_height() // 2))
+            # Minimal neon buttons only — ship counts are shown in npc_panel.
+            self._button_rects = {}
+            self._draw_button(screen, self.layout.button_end_turn, "END TURN", "↵", (0, 255, 128))
+            self._button_rects["end_turn"] = self.layout.button_end_turn
+            self._draw_button(screen, self.layout.button_retreat, "SURRENDER", "⚑", (255, 50, 50))
+            self._button_rects["retreat"] = self.layout.button_retreat
+            return
         else:
             # HEALTH
             hp = th.draw_panel(screen, self.layout.health_panel, title="HEALTH",
@@ -2042,25 +2096,22 @@ class BattleRenderer:
         ships_placed: list[str],
     ) -> None:
         """Compact ship-selector for the bestui 'Player Icon' / turn_panel region."""
-        inner = th.draw_panel(screen, rect, title="SHIPYARD", accent=th.ACCENT_PINK)
-        pad = 5
-        x = inner.x + pad
-        y = inner.y + pad
-        line_h = max(13, (inner.h - pad * 2) // max(1, len(templates)))
+        NEON_GREEN = (0, 255, 128)
+        pad = 6
+        x = rect.x + pad
+        y = rect.y + pad
+        line_h = max(13, (rect.h - pad * 2) // max(1, len(templates)))
         for i, tmpl in enumerate(templates):
             placed = tmpl.ship_id in ships_placed
             selected = (i == current_ship_idx)
             if placed:
-                color = th.TEXT_MUTED
-                prefix = "✓"
+                color, prefix, spread = th.TEXT_MUTED, "✓", 1
             elif selected:
-                color = th.ACCENT_PINK
-                prefix = f"[{i + 1}]"
+                color, prefix, spread = NEON_GREEN, f"[{i + 1}]", 2
             else:
-                color = th.TEXT
-                prefix = f"[{i + 1}]"
+                color, prefix, spread = th.ACCENT_CYAN, f"[{i + 1}]", 1
             label = f"{prefix} {tmpl.name[:8].upper()}"
-            screen.blit(th.Fonts.mono_small.render(label, True, color), (x, y))
+            self._draw_glow_text(screen, label, (x, y), color, th.Fonts.mono_small, spread=spread)
             y += line_h
 
     def _draw_placement_roster(
@@ -2099,30 +2150,37 @@ class BattleRenderer:
         ships_placed: list[str],
         templates: list,
     ) -> None:
-        inner = th.draw_panel(screen, rect, title="FLEET DEPLOYMENT", accent=th.ACCENT_CYAN)
+        NEON_GREEN = (0, 255, 128)
         pad = 14
+        # Big progress counter — centered on the main battlefield screen
         progress = f"{len(ships_placed)} / {len(templates)} PLACED"
-        prog_surf = th.Fonts.big.render(progress, True, th.ACCENT_PINK)
-        screen.blit(prog_surf, (inner.centerx - prog_surf.get_width() // 2, inner.y + pad))
+        prog_w = th.Fonts.big.size(progress)[0]
+        prog_h = th.Fonts.big.size(progress)[1]
+        px = rect.centerx - prog_w // 2
+        py = rect.y + pad
+        self._draw_glow_text(screen, progress, (px, py), NEON_GREEN, th.Fonts.big, spread=3)
 
         orient = "HORIZONTAL" if horizontal else "VERTICAL"
         lines = [
             ("1-5", "select ship"),
             ("R / RMB", "rotate"),
-            ("LMB grid", "place ship"),
+            ("LMB GRID", "place ship"),
             ("ESC", "quit"),
-            (f"ORIENT:", orient),
+            ("ORIENT:", orient),
         ]
-        lx = inner.x + pad
-        ly = inner.y + pad + prog_surf.get_height() + 12
+        lx = rect.x + pad
+        ly = py + prog_h + 18
         for key, desc in lines:
-            k = th.Fonts.body_bold.render(key, True, th.ACCENT_CYAN)
-            d = th.Fonts.body.render(desc, True, th.TEXT_DIM)
-            screen.blit(k, (lx, ly))
-            screen.blit(d, (lx + k.get_width() + 8, ly))
-            ly += max(k.get_height(), d.get_height()) + 6
+            key_w = th.Fonts.body_bold.size(key)[0]
+            key_h = th.Fonts.body_bold.size(key)[1]
+            self._draw_glow_text(screen, key, (lx, ly), th.ACCENT_CYAN, th.Fonts.body_bold, spread=1)
+            self._draw_glow_text(screen, desc, (lx + key_w + 10, ly), th.TEXT_DIM, th.Fonts.body, spread=1)
+            ly += key_h + 8
 
     def _draw_placement_bar(self, screen, current_ship_idx, horizontal, templates, placed) -> None:
+        if self.layout.bestui:
+            # Instructions are already shown on the main battlefield — skip bar.
+            return
         bar = self.layout.bottom_bar
         inner = th.draw_panel(screen, bar, title="PLACEMENT CONTROLS", accent=th.ACCENT_PINK)
         pad = 12
