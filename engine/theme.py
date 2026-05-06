@@ -242,3 +242,21 @@ def render_text_with_shadow(
     surface.blit(shadow_surf, (pos[0] + 1, pos[1] + 1))
     surface.blit(main, pos)
     return pygame.Rect(pos[0], pos[1], main.get_width(), main.get_height())
+
+
+def draw_glow_text(
+    surface: pygame.Surface,
+    text: str,
+    pos: tuple[int, int],
+    color: tuple[int, int, int],
+    font: pygame.font.Font,
+    spread: int = 2,
+) -> None:
+    """Neon glow: blit text at small pixel offsets with low alpha for a bloom halo."""
+    x, y = pos
+    bloom = font.render(text, True, color)
+    for s in range(spread, 0, -1):
+        bloom.set_alpha(max(15, 70 // s))
+        for dx, dy in ((-s, 0), (s, 0), (0, -s), (0, s)):
+            surface.blit(bloom, (x + dx, y + dy))
+    surface.blit(font.render(text, True, color), pos)

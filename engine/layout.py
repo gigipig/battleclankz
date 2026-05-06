@@ -290,47 +290,26 @@ def _compute_layout_bestui(win_w: int, win_h: int) -> Layout:
     log_panel = R["Activity Log"]
     turn_panel = R["Player Icon"]
 
-    # --- health region → health + shields (split left/right) ---
+    # --- health region → END TURN + SURRENDER buttons only ---
     h_rect = R["health"]
-    half_w = h_rect.w // 2
-    health_panel  = pygame.Rect(h_rect.x,          h_rect.y, half_w,           h_rect.h)
-    shields_panel = pygame.Rect(h_rect.x + half_w, h_rect.y, h_rect.w - half_w, h_rect.h)
+    btn_gap = 4
+    btn_h = h_rect.h - 10
+    btn_w = (h_rect.w - btn_gap) // 2 - 4
+    button_end_turn = pygame.Rect(h_rect.x + 2,                   h_rect.y + 5, btn_w, btn_h)
+    button_retreat  = pygame.Rect(h_rect.x + btn_w + btn_gap + 2, h_rect.y + 5, btn_w, btn_h)
+    button_powerup  = pygame.Rect(-400, -400, 1, 1)
+    button_options  = pygame.Rect(-400, -400, 1, 1)
+    health_panel    = pygame.Rect(-400, -400, 1, 1)
+    shields_panel   = pygame.Rect(-400, -400, 1, 1)
+    bottom_bar      = h_rect.copy()
+    command_panel   = pygame.Rect(-400, -400, 1, 1)
+    status_panel    = pygame.Rect(-400, -400, 1, 1)
 
-    # --- Weapons region → powerups / inventory / weapon / command+buttons ---
+    # --- Weapons region → full inventory (2×4), no powerups/weapon panels ---
     w_rect = R["Weapons"]
-    pw_h   = 32   # powerups strip
-    inv_h  = 58   # inventory slots
-    wep_h  = 28   # selected weapon display
-    btn_h  = w_rect.h - pw_h - inv_h - wep_h  # remainder → command + buttons
-
-    powerups_panel  = pygame.Rect(w_rect.x, w_rect.y,                   w_rect.w, pw_h)
-    inventory_panel = pygame.Rect(w_rect.x, w_rect.y + pw_h,            w_rect.w, inv_h)
-    weapon_panel    = pygame.Rect(w_rect.x, w_rect.y + pw_h + inv_h,    w_rect.w, wep_h)
-
-    bar_y = w_rect.y + pw_h + inv_h + wep_h
-    bar_h = max(btn_h, 22)
-    bottom_bar    = pygame.Rect(w_rect.x, bar_y, w_rect.w, bar_h)
-    cmd_w         = w_rect.w * 2 // 5
-    command_panel = pygame.Rect(w_rect.x, bar_y, cmd_w, bar_h)
-    status_panel  = pygame.Rect(-400, -400, 100, 40)  # hidden — not shown in bestui
-
-    # Buttons: 4 equal-width buttons in the remaining width
-    btn_area_x = w_rect.x + cmd_w + 4
-    btn_area_w = w_rect.w - cmd_w - 4
-    btn_gap    = 3
-    btn_w      = (btn_area_w - btn_gap * 3) // 4
-    btn_y_off  = (bar_h - min(bar_h, 20)) // 2
-    def _btn(i: int) -> pygame.Rect:
-        return pygame.Rect(
-            btn_area_x + i * (btn_w + btn_gap),
-            bar_y + btn_y_off,
-            btn_w,
-            min(bar_h, 20),
-        )
-    button_end_turn = _btn(0)
-    button_powerup  = _btn(1)
-    button_retreat  = _btn(2)
-    button_options  = _btn(3)
+    inventory_panel = w_rect.copy()
+    powerups_panel  = pygame.Rect(-400, -400, 1, 1)
+    weapon_panel    = pygame.Rect(-400, -400, 1, 1)
 
     return Layout(
         win_w=win_w,
