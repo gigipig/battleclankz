@@ -81,9 +81,20 @@ class ShipPhysics:
     """
     speed: float = 0.0          # current signed speed (units/sec)
     target: float = 0.0         # desired signed speed
-    max_forward: float = 8.0
-    max_reverse: float = -2.5
-    accel: float = 5.0
+    max_forward: float = 10.0
+    max_reverse: float = -3.0
+    accel: float = 7.0
+
+
+@dataclass
+class CannonReady:
+    """Cannon reload state for a sailing ship.
+
+    ``reload_remaining`` counts down from RELOAD_SECS to 0 in the
+    server's physics tick. ``FireCannonAction`` is rejected while > 0.
+    """
+    reload_remaining: float = 0.0
+    RELOAD_SECS: float = 2.5
 
 
 @dataclass

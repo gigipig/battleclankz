@@ -786,14 +786,18 @@ class PlaceChestAction(Action):
 @register_action
 @dataclass
 class TurnShipAction(Action):
-    """Snap the actor's heading by one 45° quantum (left = -1, right = +1)
-    and apply the 80%-speed-loss turn penalty.
+    """Rotate the actor's heading continuously while A/D are held.
 
-    Used in the open-ocean lobby. The penalty is the design hook that
-    makes "going straight" rewarding — accelerate slowly, but high max
-    speed pays off if you commit to a heading.
+    ``direction`` is +1 (right/CW) or -1 (left/CCW). ``dt`` is the
+    time-step in seconds — the lobby sends one of these each physics
+    tick for every frame a turn key is held, passing the actual tick
+    dt so the angular delta is frame-rate independent.
+
+    A small speed drag proportional to dt is also applied (see
+    ``engine/sea.py:TURN_DRAG_PER_S``).
     """
-    direction: int = 1  # +1 = right/CW, -1 = left/CCW
+    direction: int = 1   # +1 = right/CW, -1 = left/CCW
+    dt: float = 0.033    # seconds (default ≈ 30 Hz tick)
 
     def execute(self, world: World, bus: EventBus) -> ActionResult:
         from engine.sea import apply_turn
@@ -805,11 +809,71 @@ class TurnShipAction(Action):
         phys = world.get_component(self.entity_id, ShipPhysics)
         if heading is None or phys is None:
             return ActionResult.failure("Entity isn't a sailing ship")
-        apply_turn(heading, phys, self.direction)
+        apply_turn(heading, phys, self.direction, self.dt)
         return ActionResult.success(
-            "Turned.",
-            angle=heading.angle, speed=phys.speed,
+            "Turned.", angle=heading.angle, speed=phys.speed,
         )
+
+
+@register_action
+@dataclass
+class FireCannonAction(Action):
+    """Fire the ship's cannon. Rejected while reloading (2.5 s).
+
+    Range = BOAT_LENGTH_UNITS * 3.5 + forward_speed * 0.35 world units —
+    going faster gives a bit more range. The landing point is stored in
+    the world's ``"cannonballs"`` resource list so ``sea.step_world``
+    can tick the flight and emit ``CannonballLanded``.
+    """
+
+    def execute(self, world: World, bus: EventBus) -> ActionResult:
+        import math
+        from engine.events import CannonballFired
+        from entities.components import CannonReady, Heading, SeaPosition, ShipPhysics
+
+        cannon = world.get_component(self.entity_id, CannonReady)
+        if cannon is None:
+            return ActionResult.failure("No cannon on this ship")
+        if cannon.reload_remaining > 0:
+            return ActionResult.failure(
+                f"Reloading — {cannon.reload_remaining:.1f}s remaining",
+            )
+
+        pos = world.get_component(self.entity_id, SeaPosition)
+        heading = world.get_component(self.entity_id, Heading)
+        phys = world.get_component(self.entity_id, ShipPhysics)
+        if pos is None or heading is None:
+            return ActionResult.failure("Ship has no position or heading")
+
+        fwd_speed = phys.speed if phys else 0.0
+        # One "boat length" ≈ 2.1 world units (bow 1.4 + stern 0.7).
+        boat_length = 2.1
+        range_ = boat_length * 3.5 + max(0.0, fwd_speed) * 0.35
+        flight_time = 1.8  # seconds — tune for desired arc feel
+
+        end_x = pos.x + math.cos(heading.angle) * range_
+        end_y = pos.y + math.sin(heading.angle) * range_
+
+        # Register ball in flight so step_world can advance it.
+        balls = list(world.get_resource("cannonballs") or [])
+        balls.append({
+            "shooter_id": self.entity_id,
+            "start_x": pos.x, "start_y": pos.y,
+            "end_x": end_x, "end_y": end_y,
+            "elapsed": 0.0, "flight_time": flight_time,
+        })
+        world.set_resource("cannonballs", balls)
+
+        cannon.reload_remaining = cannon.RELOAD_SECS
+
+        bus.emit(CannonballFired(
+            shooter_id=self.entity_id,
+            start_x=pos.x, start_y=pos.y,
+            end_x=end_x, end_y=end_y,
+            flight_time=flight_time,
+            reload_remaining=cannon.RELOAD_SECS,
+        ))
+        return ActionResult.success("Fired!")
 
 
 @register_action

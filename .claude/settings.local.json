@@ -8,7 +8,9 @@
       "Bash(git commit -m 'Initial commit:*)",
       "Bash(Get-ChildItem -Path \"C:\\\\Users\\\\Sam\\\\Documents\\\\GitHub\\\\battleclankz\" -Force)",
       "Bash(Select-Object Name, Mode)",
-      "Bash(git *)"
+      "Bash(git *)",
+      "Bash(venv/bin/python -m py_compile engine/sea.py engine/actions.py lobby.py)",
+      "Bash(venv/bin/python -m py_compile engine/sea.py engine/events.py engine/actions.py engine/lobby_renderer.py lobby.py entities/components.py)"
     ]
   }
 }

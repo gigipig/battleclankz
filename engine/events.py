@@ -311,6 +311,38 @@ class ShipRevealed(Event):
 
 @register_event
 @dataclass
+class CannonballFired(Event):
+    """A ship fired its cannon. Broadcast to all clients so every
+    peer can animate the arc. The trajectory is fully specified so
+    clients don't need to re-simulate: lerp from (start) to (end)
+    over ``flight_time`` seconds, with a visual height arc.
+
+    ``reload_remaining`` is the shooter's new reload countdown — lets
+    the shooter's own HUD update without a separate message.
+    """
+    shooter_id: int = 0
+    start_x: float = 0.0
+    start_y: float = 0.0
+    end_x: float = 0.0
+    end_y: float = 0.0
+    flight_time: float = 1.8
+    reload_remaining: float = 2.5
+
+
+@register_event
+@dataclass
+class CannonballLanded(Event):
+    """Emitted by the server's physics tick when a cannonball's flight
+    time expires. Landing position included for VFX (splash).
+    Future: carry damage / hit info once encounter system exists.
+    """
+    shooter_id: int = 0
+    x: float = 0.0
+    y: float = 0.0
+
+
+@register_event
+@dataclass
 class ShipMoved(Event):
     """Open-ocean lobby — server broadcasts each ship's authoritative
     pose every physics tick (or every Nth tick for bandwidth).
@@ -326,6 +358,7 @@ class ShipMoved(Event):
     angle: float = 0.0
     speed: float = 0.0
     target: float = 0.0
+    reload_remaining: float = 0.0
 
 
 @register_event

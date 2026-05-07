@@ -25,7 +25,7 @@ import math
 import random
 from dataclasses import dataclass
 
-from entities.components import Heading, SeaPosition, ShipPhysics
+from entities.components import CannonReady, Heading, SeaPosition, ShipPhysics
 
 
 # ---------------------------------------------------------------------------
@@ -36,12 +36,13 @@ from entities.components import Heading, SeaPosition, ShipPhysics
 #: this distance from the origin; rocks ring just inside it.
 WORLD_RADIUS = 50.0
 
-#: Each TurnShipAction snaps heading to the nearest multiple of this
-#: angle. 45° gives 8-way movement — committal but readable.
-TURN_QUANTUM = math.pi / 4
+#: Degrees per second of continuous rotation while A/D are held.
+TURN_RATE_DEG_S = 150.0
+TURN_RATE_RAD_S = math.radians(TURN_RATE_DEG_S)
 
-#: After a turn, ``speed *= TURN_PENALTY`` — i.e. lose 80%, keep 20%.
-TURN_PENALTY = 0.20
+#: Speed multiplier applied *per second* of active turning. 0.92 means
+#: holding a turn for 1 s costs 8% top speed — noticeable but not harsh.
+TURN_DRAG_PER_S = 0.92
 
 #: Approximate radius of a ship's collision footprint in world units.
 #: The ship sprite is larger; this is the "stopping bubble".
@@ -98,11 +99,16 @@ def generate_rocks(seed: int = 1, count: int = 60,
 # Physics tick
 # ---------------------------------------------------------------------------
 
-def step_world(world, dt: float) -> list[int]:
+def step_world(world, dt: float) -> tuple[list[int], list]:
     """Advance every ship in ``world`` by ``dt`` seconds.
 
-    Returns the list of entity IDs whose position or speed changed —
-    the caller (lobby loop) broadcasts ``ShipMoved`` for those.
+    Returns ``(moved_eids, landed_events)``:
+      * ``moved_eids`` — entity IDs whose position/speed changed;
+        caller broadcasts ``ShipMoved`` for these.
+      * ``landed_events`` — ``CannonballLanded`` instances for balls
+        that completed their flight this tick; caller broadcasts them.
+        (World has no bus; events are passed up to the lobby loop.)
+
 
     Order of operations per ship:
       1. Accelerate ``speed`` toward ``target``, capped by max_*.
@@ -159,27 +165,54 @@ def step_world(world, dt: float) -> list[int]:
         if (pos.x != old_x or pos.y != old_y or phys.speed != old_speed):
             moved.append(eid)
 
-    return moved
+    # Reload cooldowns.
+    for _eid, cannon in world.query(CannonReady):
+        if cannon.reload_remaining > 0:
+            cannon.reload_remaining = max(0.0, cannon.reload_remaining - dt)
+
+    # Cannonball flights — returns events to broadcast.
+    landed = _step_cannonballs(world, dt)
+
+    return moved, landed
+
+
+def _step_cannonballs(world, dt: float) -> list:
+    """Advance all in-flight cannonballs. Returns ``CannonballLanded``
+    instances for those whose flight expires this tick."""
+    from engine.events import CannonballLanded
+
+    balls = world.get_resource("cannonballs")
+    if not balls:
+        return []
+
+    remaining = []
+    landed = []
+    for ball in balls:
+        ball["elapsed"] += dt
+        if ball["elapsed"] >= ball["flight_time"]:
+            landed.append(CannonballLanded(
+                shooter_id=ball["shooter_id"],
+                x=ball["end_x"],
+                y=ball["end_y"],
+            ))
+        else:
+            remaining.append(ball)
+
+    world.set_resource("cannonballs", remaining)
+    return landed
 
 
 # ---------------------------------------------------------------------------
 # Action helpers
 # ---------------------------------------------------------------------------
 
-def quantize_heading(angle: float) -> float:
-    """Snap an angle to the nearest TURN_QUANTUM (45°)."""
-    steps = round(angle / TURN_QUANTUM)
-    return (steps * TURN_QUANTUM) % (2 * math.pi)
+def apply_turn(heading: Heading, phys: ShipPhysics,
+               direction: int, dt: float) -> None:
+    """Rotate by ``TURN_RATE_RAD_S * dt`` in ``direction`` (+1 = right/CW,
+    -1 = left/CCW) and apply the per-second turn drag.
 
-
-def apply_turn(heading: Heading, phys: ShipPhysics, direction: int) -> None:
-    """Rotate by one TURN_QUANTUM in ``direction`` (+1 = right/CW,
-    -1 = left/CCW). Applies the 80% speed cut.
-
-    Used by ``TurnShipAction.execute``. Centralised here so the
-    lobby AI driver (when it lands) can reuse the same rule.
+    Continuous: called every frame A/D is held. The drag is proportional
+    to dt so the speed cost is the same regardless of frame rate.
     """
-    heading.angle = (heading.angle + direction * TURN_QUANTUM) % (2 * math.pi)
-    phys.speed *= TURN_PENALTY
-    # Don't touch ``target`` — the player still wants to go forward,
-    # so they re-accelerate after the cut.
+    heading.angle = (heading.angle + direction * TURN_RATE_RAD_S * dt) % (2 * math.pi)
+    phys.speed *= TURN_DRAG_PER_S ** dt
