@@ -7,6 +7,7 @@ that a palette change propagates everywhere.
 
 from __future__ import annotations
 
+import glob as _glob
 import os
 import pygame
 
@@ -226,6 +227,56 @@ def make_water_tile(
     pygame.draw.line(surf, dark, (0, 0), (cell - 1, 0), 1)
     pygame.draw.line(surf, dark, (0, 0), (0, cell - 1), 1)
     return surf
+
+
+def load_water_anim_frames(
+    grid_px: int,
+    frames_dir: str = "assets/tiles/water_frames",
+    gif_path: str = "assets/tiles/water_anim.gif",
+) -> list[pygame.Surface]:
+    """Load animated water frames scaled to grid_px × grid_px.
+
+    Priority:
+      1. assets/tiles/water_anim.gif  (drop any GIF here to override)
+      2. assets/tiles/water_frames/frame_*.png  (ffmpeg-extracted PNGs)
+
+    Returns a list of surfaces ready to blit as the full-grid background,
+    or [] if no source is found.
+    """
+    raw_surfaces: list[pygame.Surface] = []
+
+    # --- GIF via PIL ---
+    if os.path.exists(gif_path):
+        try:
+            from PIL import Image as _PILImage  # type: ignore
+            gif = _PILImage.open(gif_path)
+            for frame_idx in range(getattr(gif, "n_frames", 1)):
+                gif.seek(frame_idx)
+                frame_rgba = gif.convert("RGBA")
+                w, h = frame_rgba.size
+                raw = pygame.image.frombuffer(
+                    frame_rgba.tobytes(), (w, h), "RGBA"
+                ).convert()
+                raw_surfaces.append(raw)
+        except Exception:
+            raw_surfaces = []
+
+    # --- PNG sequence fallback ---
+    if not raw_surfaces:
+        paths = sorted(_glob.glob(os.path.join(frames_dir, "frame_*.png")))
+        for path in paths:
+            try:
+                raw_surfaces.append(pygame.image.load(path).convert())
+            except Exception:
+                pass
+
+    if not raw_surfaces:
+        return []
+
+    return [
+        pygame.transform.smoothscale(s, (grid_px, grid_px))
+        for s in raw_surfaces
+    ]
 
 
 def render_text_with_shadow(

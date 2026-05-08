@@ -8,7 +8,13 @@
       "Bash(git commit -m 'Initial commit:*)",
       "Bash(Get-ChildItem -Path \"C:\\\\Users\\\\Sam\\\\Documents\\\\GitHub\\\\battleclankz\" -Force)",
       "Bash(Select-Object Name, Mode)",
-      "Bash(git *)"
+      "Bash(git *)",
+      "Bash(python -c \"from engine.saves import save_player, load_player; print\\('OK'\\)\")",
+      "Bash(ffprobe -v quiet -print_format json -show_streams \"C:/Users/Sam/Documents/GitHub/battleclankz/assets/tiles/water.mkv\")",
+      "Bash(ffprobe *)",
+      "Bash(mkdir -p \"C:/Users/Sam/Documents/GitHub/battleclankz/assets/tiles/water_frames\")",
+      "Bash(ffmpeg -y -i \"C:/Users/Sam/Documents/GitHub/battleclankz/assets/tiles/water.mkv\" -vf \"fps=10,scale=128:128\" -t 4 -q:v 2 \"C:/Users/Sam/Documents/GitHub/battleclankz/assets/tiles/water_frames/frame_%03d.png\")",
+      "Bash(python -m py_compile engine/theme.py engine/battle_renderer.py)"
     ]
   }
 }

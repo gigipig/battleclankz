@@ -224,6 +224,11 @@ class BattleRenderer:
         # Sprite + log state
         self._sprites: dict[str, pygame.Surface] = {}
         self._explosion_frames: list[pygame.Surface] = []
+        self._water_frames: list[pygame.Surface] = []        # base school frames
+        self._water_mirror_frames: list[pygame.Surface] = []  # 180°-flipped, delayed
+        self._water_own_frames: list[pygame.Surface] = []     # own-grid size (colour match)
+        self._water_own_mirror_frames: list[pygame.Surface] = []
+        self.WATER_MIRROR_DELAY = 44  # frames offset (~4 s at 10 fps)
         self._effects: list[Effect] = []
         self._weapon_shots: list[WeaponShot] = []
         self._weapon_badges: list[WeaponBadge] = []
@@ -440,6 +445,21 @@ class BattleRenderer:
             cs, th.WATER_LIGHT,
             (th.WATER_LIGHT[0] + 8, th.WATER_LIGHT[1] + 12, th.WATER_LIGHT[2] + 18),
         )
+        grid_px = GRID_SIZE * cs
+        self._water_frames = th.load_water_anim_frames(grid_px)
+        self._water_mirror_frames = [
+            pygame.transform.flip(f, True, True) for f in self._water_frames
+        ]
+        own_cs = self.layout.own_cell_size or cs
+        if own_cs != cs:
+            own_grid_px = GRID_SIZE * own_cs
+            self._water_own_frames = th.load_water_anim_frames(own_grid_px)
+            self._water_own_mirror_frames = [
+                pygame.transform.flip(f, True, True) for f in self._water_own_frames
+            ]
+        else:
+            self._water_own_frames = self._water_frames
+            self._water_own_mirror_frames = self._water_mirror_frames
 
         self._load_sprite("hit_marker", "assets/tiles/hit_marker.png", cell)
         self._load_sprite("miss_marker", "assets/tiles/miss_marker.png", cell)
@@ -891,27 +911,61 @@ class BattleRenderer:
                 num = th.Fonts.mono_small.render(str(i + 1), True, label_color)
                 screen.blit(num, (ox - 14, oy + i * cs + cs // 2 - num.get_height() // 2))
 
-        # Pre-scale per-cell sprites if the overridden cs differs from the
-        # layout's baked cell size (used by IRL-mode warped local-board path).
         layout_cs = self.layout.cell_size
+        grid_px = GRID_SIZE * cs
+
+        # --- Animated full-grid water background ---
+        if self._water_frames:
+            # Pick the right frame list — own grid is pre-baked at its own size
+            # so both panels show identical colour with no runtime rescaling.
+            own_cs = self.layout.own_cell_size or layout_cs
+            use_own = (cs == own_cs and own_cs != layout_cs)
+            frames_base   = self._water_own_frames   if use_own else self._water_frames
+            frames_mirror = self._water_own_mirror_frames if use_own else self._water_mirror_frames
+
+            n = len(frames_base)
+            fidx = (pygame.time.get_ticks() // 100) % n
+            midx = (fidx + self.WATER_MIRROR_DELAY) % n
+
+            base_frame   = frames_base[fidx]
+            mirror_frame = frames_mirror[midx]
+
+            if base_frame.get_width() != grid_px:
+                base_frame   = pygame.transform.scale(base_frame,   (grid_px, grid_px))
+                mirror_frame = pygame.transform.scale(mirror_frame, (grid_px, grid_px))
+
+            screen.blit(base_frame, (ox, oy))
+            screen.blit(mirror_frame, (ox, oy), special_flags=pygame.BLEND_RGB_MAX)
+
+            # Grid lines so cells are distinguishable
+            line_col = (30, 55, 110)
+            for i in range(GRID_SIZE + 1):
+                pygame.draw.line(screen, line_col, (ox + i * cs, oy), (ox + i * cs, oy + grid_px))
+                pygame.draw.line(screen, line_col, (ox, oy + i * cs), (ox + grid_px, oy + i * cs))
+        else:
+            # Static per-cell tiles fallback
+            if cs != layout_cs:
+                wdark = pygame.transform.scale(self._sprites["water_dark"], (cs, cs))
+                wlight = pygame.transform.scale(self._sprites["water_light"], (cs, cs))
+            else:
+                wdark = self._sprites["water_dark"]
+                wlight = self._sprites["water_light"]
+
         if cs != layout_cs:
-            wdark = pygame.transform.scale(self._sprites["water_dark"], (cs, cs))
-            wlight = pygame.transform.scale(self._sprites["water_light"], (cs, cs))
             fog = pygame.transform.scale(self._sprites["fog"], (cs, cs)) if "fog" in self._sprites else None
             dmg_overlay = pygame.transform.scale(self._sprites["damage_overlay"], (cs, cs)) if "damage_overlay" in self._sprites else None
             chest_hidden = pygame.transform.scale(self._sprites["chest_hidden"], (cs, cs)) if "chest_hidden" in self._sprites else None
         else:
-            wdark = self._sprites["water_dark"]
-            wlight = self._sprites["water_light"]
             fog = self._sprites.get("fog")
             dmg_overlay = self._sprites.get("damage_overlay")
             chest_hidden = self._sprites.get("chest_hidden")
 
-        # Cell tiles
+        # Cell content (markers, ships, fog — water already handled above)
         for row in range(GRID_SIZE):
             for col in range(GRID_SIZE):
                 rect = pygame.Rect(ox + col * cs, oy + row * cs, cs, cs)
-                screen.blit(wdark if (row + col) % 2 == 0 else wlight, rect.topleft)
+                if not self._water_frames:
+                    screen.blit(wdark if (row + col) % 2 == 0 else wlight, rect.topleft)
 
                 if tracking:
                     tile = grid.tracking[row][col]
