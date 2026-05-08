@@ -334,7 +334,7 @@ def handle_placement(
 
         if event.type == pygame.KEYDOWN:
             if audio:
-                audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
+                audio.play("keyboard_press")
             if event.key == pygame.K_ESCAPE:
                 raise SystemExit()
             if pygame.K_1 <= event.key <= pygame.K_5:
@@ -396,7 +396,7 @@ def handle_battle_input(
 
         if event.type == pygame.KEYDOWN:
             if audio:
-                audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
+                audio.play("keyboard_press")
             if event.key == pygame.K_ESCAPE:
                 raise SystemExit()
             if event.key == pygame.K_RETURN:
@@ -471,7 +471,7 @@ def handle_game_over_input(renderer: BattleRenderer | None = None, audio=None) -
             continue
         if event.type == pygame.KEYDOWN:
             if audio:
-                audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
+                audio.play("keyboard_press")
             if event.key == pygame.K_ESCAPE:
                 raise SystemExit()
             if event.key == pygame.K_SPACE:
@@ -1103,7 +1103,7 @@ def main() -> None:
                     renderer.on_resize(event.w, event.h)
                     continue
                 if event.type == pygame.KEYDOWN:
-                    audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
+                    audio.play("keyboard_press")
                     if event.key == pygame.K_ESCAPE:
                         raise SystemExit()
                     pick = None
@@ -1171,7 +1171,7 @@ def main() -> None:
                                 break
 
                 if event.type == pygame.KEYDOWN:
-                    audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
+                    audio.play("keyboard_press")
                     if event.key == pygame.K_ESCAPE:
                         raise SystemExit()
 
