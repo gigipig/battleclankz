@@ -227,9 +227,14 @@ def load_all_audio() -> AudioManager:
         "mech_pl_shell_a": "assets/sfx/halflife1weapons/valve/sound/player/pl_shell1.wav",
         "mech_pl_shell_b": "assets/sfx/halflife1weapons/valve/sound/player/pl_shell2.wav",
         "mech_pl_shell_c": "assets/sfx/halflife1weapons/valve/sound/player/pl_shell3.wav",
+        "keyboard_press": "assets/sfx/keyboard/press.mp3",
+        "keyboard_spacebar": "assets/sfx/keyboard/spacebar.mp3",
     }
     for key, path in sfx_map.items():
         audio.load_sound(key, path)
+
+    audio.set_sound_volume("keyboard_press", 0.35)
+    audio.set_sound_volume("keyboard_spacebar", 0.35)
 
     # dbarrel1.wav is hot — pull it down so it sits under the cannon layer.
     audio.set_sound_volume("shot_fire", audio.sfx_volume * 0.45)

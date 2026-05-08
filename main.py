@@ -306,6 +306,7 @@ def handle_placement(
     bus: EventBus,
     renderer: BattleRenderer,
     player_id: int,
+    audio=None,
 ) -> tuple[int | None, bool, int, bool]:
     """Process all placement events in the queue.
 
@@ -332,6 +333,8 @@ def handle_placement(
             continue
 
         if event.type == pygame.KEYDOWN:
+            if audio:
+                audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
             if event.key == pygame.K_ESCAPE:
                 raise SystemExit()
             if pygame.K_1 <= event.key <= pygame.K_5:
@@ -342,6 +345,8 @@ def handle_placement(
                 rotations += 1
 
         if event.type == pygame.MOUSEBUTTONDOWN:
+            if audio:
+                audio.play("keyboard_press")
             if event.button == 1:
                 mx, my = event.pos
                 # Left-click off the placement grid cancels the current selection.
@@ -361,6 +366,7 @@ def handle_placement(
 
 def handle_battle_input(
     renderer: BattleRenderer,
+    audio=None,
 ) -> tuple[tuple[int, int] | None, tuple[int, int] | None, str | None]:
     """Process all battle events.
 
@@ -389,6 +395,8 @@ def handle_battle_input(
             continue
 
         if event.type == pygame.KEYDOWN:
+            if audio:
+                audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
             if event.key == pygame.K_ESCAPE:
                 raise SystemExit()
             if event.key == pygame.K_RETURN:
@@ -410,6 +418,8 @@ def handle_battle_input(
                 key_action = "btn_retreat"
 
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if audio:
+                audio.play("keyboard_press")
             mx, my = event.pos
             # Buttons first — they overlap the grid only at extreme small sizes.
             btn = renderer.button_at(mx, my)
@@ -439,6 +449,8 @@ def handle_battle_input(
 
         # Right-click inventory slot — discard
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+            if audio:
+                audio.play("keyboard_press")
             iidx = renderer.inventory_slot_at(*event.pos)
             if iidx is not None:
                 key_action = f"discard_{iidx}"
@@ -450,7 +462,7 @@ def handle_battle_input(
 # Game over input
 # ---------------------------------------------------------------------------
 
-def handle_game_over_input(renderer: BattleRenderer | None = None) -> str | None:
+def handle_game_over_input(renderer: BattleRenderer | None = None, audio=None) -> str | None:
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
             raise SystemExit()
@@ -458,6 +470,8 @@ def handle_game_over_input(renderer: BattleRenderer | None = None) -> str | None
             renderer.on_resize(event.w, event.h)
             continue
         if event.type == pygame.KEYDOWN:
+            if audio:
+                audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
             if event.key == pygame.K_ESCAPE:
                 raise SystemExit()
             if event.key == pygame.K_SPACE:
@@ -664,7 +678,7 @@ def main() -> None:
             cursor_grid = renderer.screen_to_grid(mx, my, "bottom")
             placed_ids = [s.ship_id for s in player_fleet.grid.ships]
 
-            ship_sel, place_flag, rotations, cancel_flag = handle_placement(world, bus, renderer, player_id)
+            ship_sel, place_flag, rotations, cancel_flag = handle_placement(world, bus, renderer, player_id, audio)
 
             # Apply rotations (odd number = flip, even = no change)
             if rotations % 2 == 1:
@@ -738,7 +752,7 @@ def main() -> None:
         elif states.current == State.PLAYING:
             if is_player_turn and not battle_over:
                 cursor_grid = renderer.screen_to_grid(mx, my, "top")
-                shot, own_click, key_action = handle_battle_input(renderer)
+                shot, own_click, key_action = handle_battle_input(renderer, audio)
 
                 # New action-bar buttons
                 if key_action == "btn_end_turn":
@@ -984,7 +998,7 @@ def main() -> None:
         # ---------------------------------------------------------------
         elif states.current == State.GAME_OVER:
             renderer.render_game_over(screen, player_won, stats=stats, gold_earned=reward_gold)
-            result = handle_game_over_input(renderer)
+            result = handle_game_over_input(renderer, audio)
             if result == "restart":
                 if player_won:
                     # Always award liar's dice on victory (per sources.txt — players
@@ -1089,6 +1103,7 @@ def main() -> None:
                     renderer.on_resize(event.w, event.h)
                     continue
                 if event.type == pygame.KEYDOWN:
+                    audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
                     if event.key == pygame.K_ESCAPE:
                         raise SystemExit()
                     pick = None
@@ -1111,6 +1126,7 @@ def main() -> None:
                         audio.play_music("assets/music/shop.ogg")
                         states.replace(State.SHOPPING)
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    audio.play("keyboard_press")
                     pick = renderer.reward_card_at(mx, my, len(reward_choices))
                     if pick is not None:
                         chosen = reward_choices[pick]
@@ -1139,6 +1155,7 @@ def main() -> None:
                     continue
                 # Right-click own inventory slot in shop → sell for half price
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+                    audio.play("keyboard_press")
                     if hasattr(renderer, "_shop_inv_rects"):
                         for i, rect in enumerate(renderer._shop_inv_rects):
                             if rect.collidepoint(event.pos):
@@ -1154,6 +1171,7 @@ def main() -> None:
                                 break
 
                 if event.type == pygame.KEYDOWN:
+                    audio.play("keyboard_spacebar" if event.key == pygame.K_SPACE else "keyboard_press")
                     if event.key == pygame.K_ESCAPE:
                         raise SystemExit()
 
