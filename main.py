@@ -359,7 +359,95 @@ def handle_placement(
 # Battle phase input
 # ---------------------------------------------------------------------------
 
+<<<<<<< HEAD
 from engine.input import handle_battle_input  # re-export for tests/back-compat
+=======
+def handle_battle_input(
+    renderer: BattleRenderer,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None, str | None]:
+    """Process all battle events.
+
+    Returns (shot_coords, own_click_coords, key_action).
+
+    shot_coords: left-click on the enemy (top) grid.
+    own_click_coords: left-click on your own (bottom) grid — used to target powerups.
+    key_action:
+      'item_0'...'item_7' — select inventory slot
+      'item_clear'        — clear selection
+      'discard'           — discard selected item
+      'discard_<n>'       — right-click inventory slot
+      'powerup_<n>'       — click a powerup-strip slot
+      'btn_end_turn' / 'btn_powerup' / 'btn_retreat'
+    """
+    shot = None
+    own_click = None
+    key_action = None
+
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            raise SystemExit()
+
+        if event.type == pygame.VIDEORESIZE:
+            renderer.on_resize(event.w, event.h)
+            continue
+
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                raise SystemExit()
+            if event.key == pygame.K_RETURN:
+                key_action = "btn_end_turn"
+                continue
+            # Digits 1-9 → inventory hotkey
+            if pygame.K_1 <= event.key <= pygame.K_9:
+                digit = event.key - pygame.K_0
+                if 1 <= digit <= min(INVENTORY_SIZE, 9):
+                    key_action = f"item_{digit - 1}"
+                    continue
+            if event.key == pygame.K_q:
+                key_action = "item_clear"
+            elif event.key == pygame.K_x:
+                key_action = "discard"
+            elif event.key == pygame.K_p:
+                key_action = "btn_powerup"
+            elif event.key == pygame.K_r:
+                key_action = "btn_retreat"
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            mx, my = event.pos
+            # Buttons first — they overlap the grid only at extreme small sizes.
+            btn = renderer.button_at(mx, my)
+            if btn is not None:
+                key_action = f"btn_{btn}"
+                continue
+            # Powerup strip click
+            pidx = renderer.powerup_slot_at(mx, my)
+            if pidx is not None:
+                key_action = f"powerup_{pidx}"
+                continue
+            # Inventory slot click → select
+            iidx = renderer.inventory_slot_at(mx, my)
+            if iidx is not None:
+                key_action = f"item_{iidx}"
+                continue
+
+            grid_side = renderer.which_grid(mx, my)
+            if grid_side == "top":
+                coords = renderer.screen_to_grid(mx, my, "top")
+                if coords is not None:
+                    shot = coords
+            elif grid_side == "bottom":
+                coords = renderer.screen_to_grid(mx, my, "bottom")
+                if coords is not None:
+                    own_click = coords
+
+        # Right-click inventory slot — discard
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+            iidx = renderer.inventory_slot_at(*event.pos)
+            if iidx is not None:
+                key_action = f"discard_{iidx}"
+
+    return shot, own_click, key_action
+>>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +743,7 @@ def main() -> None:
             if is_player_turn and not battle_over:
                 cursor_grid = renderer.screen_to_grid(mx, my, "top")
                 shot, own_click, key_action = handle_battle_input(renderer)
+<<<<<<< HEAD
 
                 if key_action == "quit":
                     raise SystemExit()
@@ -662,6 +751,11 @@ def main() -> None:
                 # New action-bar buttons
                 if key_action == "btn_end_turn":
                     # Manual end-turn: forfeit the rest of the turn.
+=======
+
+                # New action-bar buttons
+                if key_action == "btn_end_turn":
+>>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
                     # EndTurnAction is purely a "pass" signal; doesn't
                     # mutate world state. Apply on view to log it,
                     # then manually flip turn (no TurnChanged event
@@ -685,9 +779,9 @@ def main() -> None:
                     else:
                         renderer.add_message("No power-ups available.", (200, 150, 50))
                 elif key_action == "btn_retreat":
-                    renderer.add_message("RETREAT not yet implemented.", (200, 150, 50))
-                elif key_action == "btn_options":
-                    renderer.add_message("Options menu coming soon.", (150, 180, 210))
+                    battle_over = True
+                    player_won = False
+                    renderer.add_message("You surrendered. DEFEAT.", (200, 80, 80))
                 elif key_action and key_action.startswith("powerup_"):
                     pidx = int(key_action.split("_")[1])
                     powerups = [s for s in inventory.slots if s is not None and not s.is_weapon]

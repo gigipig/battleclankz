@@ -13,6 +13,7 @@ import pygame
 
 from engine.grid import GRID_SIZE
 from engine import irl_layout
+from engine import bestui_layout
 
 
 # Sizing constants — tuned to keep the design-template proportions.
@@ -67,9 +68,17 @@ class Layout:
     # IRL backdrop geometry (None when the photo background is disabled).
     irl: "irl_layout.IrlGeometry | None" = None
 
+    # bestui mode — separate cell sizes per grid when the two grids differ.
+    # 0 means "fall back to cell_size". Set by _compute_layout_bestui.
+    enemy_cell_size: int = 0
+    own_cell_size: int = 0
+    bestui: bool = False
+
 
 def compute_layout(win_w: int, win_h: int) -> Layout:
     """Compute the full battle-screen layout for the given viewport size."""
+    if bestui_layout.ENABLED:
+        return _compute_layout_bestui(win_w, win_h)
     if irl_layout.ENABLED:
         return _compute_layout_irl(win_w, win_h)
     win_w = max(win_w, MIN_WIN_W)
@@ -240,4 +249,114 @@ def _compute_layout_irl(win_w: int, win_h: int) -> Layout:
         button_retreat=panels["button_retreat"],
         button_options=panels["button_options"],
         irl=geom,
+    )
+
+
+def _compute_layout_bestui(win_w: int, win_h: int) -> Layout:
+    """Layout driven by ui_regions.json + bestui2.png.
+
+    Each named region becomes one or more Layout panel rects. The two grids
+    use separate cell sizes because 'Main Battlefield' is much larger than
+    'Your Battlefield'.
+    """
+    win_w = max(bestui_layout.NATIVE_W, win_w)
+    win_h = max(bestui_layout.NATIVE_H, win_h)
+
+    R = bestui_layout.compute_rects(win_w, win_h)
+
+    # Helper: fit a 10×10 grid (with 14px label gutter) into a rect.
+    LABEL_GUTTER = 14
+    def _grid_fit(panel: pygame.Rect) -> tuple[int, tuple[int, int]]:
+        avail_w = panel.w - LABEL_GUTTER
+        avail_h = panel.h - LABEL_GUTTER
+        cs = max(10, min(avail_w, avail_h) // GRID_SIZE)
+        grid_px = cs * GRID_SIZE
+        ox = panel.x + LABEL_GUTTER + (avail_w - grid_px) // 2
+        oy = panel.y + LABEL_GUTTER + (avail_h - grid_px) // 2
+        return cs, (ox, oy)
+
+    enemy_panel = R["Main Battlefield"]
+    own_panel   = R["Your Battlefield"]
+
+    enemy_cs, enemy_origin = _grid_fit(enemy_panel)
+    own_cs,   own_origin   = _grid_fit(own_panel)
+
+    # Use the enemy (larger) cell size as the canonical cell_size so
+    # effects and weapon shots land on the correct tiles.
+    cell_size = enemy_cs
+
+    # --- Right-column panels ---
+    npc_panel = R["Opponent Information"]
+    log_panel = R["Activity Log"]
+    turn_panel = R["Player Icon"]
+
+    # --- health region → health + shields (split left/right) ---
+    h_rect = R["health"]
+    half_w = h_rect.w // 2
+    health_panel  = pygame.Rect(h_rect.x,          h_rect.y, half_w,           h_rect.h)
+    shields_panel = pygame.Rect(h_rect.x + half_w, h_rect.y, h_rect.w - half_w, h_rect.h)
+
+    # --- Weapons region → powerups / inventory / weapon / command+buttons ---
+    w_rect = R["Weapons"]
+    pw_h   = 32   # powerups strip
+    inv_h  = 58   # inventory slots
+    wep_h  = 28   # selected weapon display
+    btn_h  = w_rect.h - pw_h - inv_h - wep_h  # remainder → command + buttons
+
+    powerups_panel  = pygame.Rect(w_rect.x, w_rect.y,                   w_rect.w, pw_h)
+    inventory_panel = pygame.Rect(w_rect.x, w_rect.y + pw_h,            w_rect.w, inv_h)
+    weapon_panel    = pygame.Rect(w_rect.x, w_rect.y + pw_h + inv_h,    w_rect.w, wep_h)
+
+    bar_y = w_rect.y + pw_h + inv_h + wep_h
+    bar_h = max(btn_h, 22)
+    bottom_bar    = pygame.Rect(w_rect.x, bar_y, w_rect.w, bar_h)
+    cmd_w         = w_rect.w * 2 // 5
+    command_panel = pygame.Rect(w_rect.x, bar_y, cmd_w, bar_h)
+    status_panel  = pygame.Rect(-400, -400, 100, 40)  # hidden — not shown in bestui
+
+    # Buttons: 4 equal-width buttons in the remaining width
+    btn_area_x = w_rect.x + cmd_w + 4
+    btn_area_w = w_rect.w - cmd_w - 4
+    btn_gap    = 3
+    btn_w      = (btn_area_w - btn_gap * 3) // 4
+    btn_y_off  = (bar_h - min(bar_h, 20)) // 2
+    def _btn(i: int) -> pygame.Rect:
+        return pygame.Rect(
+            btn_area_x + i * (btn_w + btn_gap),
+            bar_y + btn_y_off,
+            btn_w,
+            min(bar_h, 20),
+        )
+    button_end_turn = _btn(0)
+    button_powerup  = _btn(1)
+    button_retreat  = _btn(2)
+    button_options  = _btn(3)
+
+    return Layout(
+        win_w=win_w,
+        win_h=win_h,
+        cell_size=cell_size,
+        enemy_panel=enemy_panel,
+        own_panel=own_panel,
+        enemy_origin=enemy_origin,
+        own_origin=own_origin,
+        turn_panel=turn_panel,
+        npc_panel=npc_panel,
+        powerups_panel=powerups_panel,
+        inventory_panel=inventory_panel,
+        weapon_panel=weapon_panel,
+        log_panel=log_panel,
+        bottom_bar=bottom_bar,
+        command_panel=command_panel,
+        health_panel=health_panel,
+        shields_panel=shields_panel,
+        status_panel=status_panel,
+        button_end_turn=button_end_turn,
+        button_powerup=button_powerup,
+        button_retreat=button_retreat,
+        button_options=button_options,
+        irl=None,
+        enemy_cell_size=enemy_cs,
+        own_cell_size=own_cs,
+        bestui=True,
     )

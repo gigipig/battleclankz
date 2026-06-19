@@ -28,6 +28,7 @@ import pygame
 from engine.grid import BattleGrid, TileState, GRID_SIZE
 from engine import layout as layoutmod
 from engine import irl_layout
+from engine import bestui_layout
 from engine import theme as th
 
 if TYPE_CHECKING:
@@ -202,8 +203,15 @@ class WeaponBadge:
 # Renderer
 # ---------------------------------------------------------------------------
 
-DEFAULT_WIN_W = irl_layout.DEFAULT_WIN_W if irl_layout.ENABLED else 1280
-DEFAULT_WIN_H = irl_layout.DEFAULT_WIN_H if irl_layout.ENABLED else 800
+if bestui_layout.ENABLED:
+    DEFAULT_WIN_W = bestui_layout.DEFAULT_WIN_W
+    DEFAULT_WIN_H = bestui_layout.DEFAULT_WIN_H
+elif irl_layout.ENABLED:
+    DEFAULT_WIN_W = irl_layout.DEFAULT_WIN_W
+    DEFAULT_WIN_H = irl_layout.DEFAULT_WIN_H
+else:
+    DEFAULT_WIN_W = 1280
+    DEFAULT_WIN_H = 800
 
 
 class BattleRenderer:
@@ -510,6 +518,12 @@ class BattleRenderer:
             if photo is not None:
                 self._sprites["irl_bg"] = photo
 
+        # bestui backdrop — bestui2.png scaled to window.
+        if self.layout.bestui:
+            bg = bestui_layout.load_background(self.layout.win_w, self.layout.win_h)
+            if bg is not None:
+                self._sprites["bestui_bg"] = bg
+
         # Splash / banners
         self._load_sprite("splash_logo", "assets/ui/splash_logo.png")
         self._load_sprite("victory_banner", "assets/ui/victory_banner.png")
@@ -704,7 +718,10 @@ class BattleRenderer:
         if which == "bottom" and self.layout.irl is not None:
             return irl_layout.screen_to_local_grid(sx, sy, self.layout.irl, GRID_SIZE)
         origin = self.layout.enemy_origin if which == "top" else self.layout.own_origin
-        cs = self.layout.cell_size
+        if which == "bottom" and self.layout.own_cell_size:
+            cs = self.layout.own_cell_size
+        else:
+            cs = self.layout.cell_size
         gx = (sx - origin[0]) // cs
         gy = (sy - origin[1]) // cs
         if 0 <= gx < GRID_SIZE and 0 <= gy < GRID_SIZE:
@@ -773,7 +790,20 @@ class BattleRenderer:
 
         irl = self.layout.irl
         # ---- Grid panels ----
-        if irl is not None:
+        if self.layout.bestui:
+            # Background image provides all chrome — draw grids without panels.
+            self._draw_grid_panel(
+                screen, self.layout.enemy_panel, self.layout.enemy_origin,
+                "ENEMY WATERS", th.ACCENT_PINK, player_grid, tracking=True,
+                chrome=False, labels=True,
+            )
+            self._draw_grid_panel(
+                screen, self.layout.own_panel, self.layout.own_origin,
+                "YOUR FLEET", th.ACCENT_CYAN, player_grid, tracking=False,
+                chrome=False, labels=True,
+                cell_size_override=self.layout.own_cell_size or self.layout.cell_size,
+            )
+        elif irl is not None:
             # Radar = rectangular fit inside photo; chrome off (photo is the chrome).
             self._draw_grid_panel(
                 screen, self.layout.enemy_panel, self.layout.enemy_origin,
@@ -800,7 +830,8 @@ class BattleRenderer:
             self._draw_cursor(screen, cursor_pos, on="top")
 
         # ---- Right column ----
-        self._draw_turn_panel(screen, turn_number)
+        if not self.layout.bestui:
+            self._draw_turn_panel(screen, turn_number)
         self._draw_npc_panel(screen, own_ships_remaining, enemy_ships_remaining,
                              currency, selected_item)
         self._draw_powerups_panel(screen, inventory, selected_item)
@@ -811,6 +842,10 @@ class BattleRenderer:
         # ---- Bottom action bar ----
         self._draw_bottom_bar(
             screen, player_grid, awaiting_target, selected_item,
+<<<<<<< HEAD
+=======
+            enemy_remaining=enemy_ships_remaining,
+>>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
         )
 
         # ---- Tooltip on hover ----
@@ -1116,7 +1151,10 @@ class BattleRenderer:
     def _draw_cursor(self, screen: pygame.Surface, cursor_pos: tuple[int, int], on: str) -> None:
         gx, gy = cursor_pos
         ox, oy = self.layout.enemy_origin if on == "top" else self.layout.own_origin
-        cs = self.layout.cell_size
+        if on == "bottom" and self.layout.own_cell_size:
+            cs = self.layout.own_cell_size
+        else:
+            cs = self.layout.cell_size
         rect = pygame.Rect(ox + gx * cs, oy + gy * cs, cs, cs)
         # Inner pink fill, low alpha
         glow = pygame.Surface((cs, cs), pygame.SRCALPHA)
@@ -1149,6 +1187,52 @@ class BattleRenderer:
         selected_item: "Item | None",
     ) -> None:
         rect = self.layout.npc_panel
+
+        if self.layout.bestui:
+            title = self._enemy_name.upper() if self._enemy_name else "ENEMY"
+            inner = th.draw_panel(screen, rect, title=title, accent=th.ACCENT_PINK)
+            pad = 8
+            cy = inner.y + pad
+
+            # Portrait centred at top
+            portrait_size = min(64, inner.w - pad * 2)
+            if self._enemy_portrait and self._enemy_portrait in self._sprites:
+                portrait = pygame.transform.smoothscale(
+                    self._sprites[self._enemy_portrait], (portrait_size, portrait_size),
+                )
+                px = inner.x + (inner.w - portrait_size) // 2
+                screen.blit(portrait, (px, cy))
+                cy += portrait_size + 6
+
+            # Gold
+            if currency is not None:
+                gx = inner.x + pad
+                gold_text = th.Fonts.body_bold.render(str(currency.gold), True, th.ACCENT_GOLD)
+                if "currency_gold" in self._sprites:
+                    gicon = pygame.transform.smoothscale(self._sprites["currency_gold"], (14, 14))
+                    screen.blit(gicon, (gx, cy))
+                    screen.blit(gold_text, (gx + 18, cy))
+                else:
+                    tag = th.Fonts.body_bold.render("◉", True, th.ACCENT_GOLD)
+                    screen.blit(tag, (gx, cy))
+                    screen.blit(gold_text, (gx + tag.get_width() + 4, cy))
+                if currency.liars_dice:
+                    dice = th.Fonts.body.render(f"×{currency.liars_dice}", True, th.TEXT_DIM)
+                    screen.blit(dice, (gx + 52, cy))
+                cy += 20
+
+            # Divider
+            pygame.draw.line(screen, th.PANEL_BORDER, (inner.x + 4, cy), (inner.right - 4, cy), 1)
+            cy += 6
+
+            # Ship counts
+            lx = inner.x + pad
+            screen.blit(th.Fonts.header.render("ENEMY SHIPS", True, th.ACCENT_PINK), (lx, cy))
+            screen.blit(th.Fonts.big.render(str(enemy_remaining), True, th.ACCENT_PINK), (lx, cy + 14))
+            screen.blit(th.Fonts.header.render("YOUR SHIPS", True, th.ACCENT_CYAN), (lx, cy + 38))
+            screen.blit(th.Fonts.big.render(str(own_remaining), True, th.ACCENT_CYAN), (lx, cy + 52))
+            return
+
         inner = th.draw_panel(screen, rect, title="NPC PROFILE", accent=th.ACCENT_PINK)
 
         pad = 10
@@ -1310,28 +1394,40 @@ class BattleRenderer:
         from engine.items import RARITY_COLORS
 
         if item is not None:
-            frame_key = f"slot_{item.rarity.value}"
-            if frame_key in self._sprites:
-                framed = pygame.transform.smoothscale(
-                    self._sprites[frame_key], (rect.w, rect.h),
-                )
-                screen.blit(framed, rect.topleft)
+            if self.layout.bestui:
+                # No frame clutter — just the icon, full-size.
+                icon_key = _icon_key_for(item)
+                icon = self._sprites.get(icon_key) if icon_key else None
+                if icon is not None:
+                    icon_scaled = pygame.transform.smoothscale(icon, (rect.w, rect.h))
+                    screen.blit(icon_scaled, rect.topleft)
+                else:
+                    letter = th.Fonts.body_bold.render(item.name[0], True, th.TEXT)
+                    screen.blit(letter, (rect.centerx - letter.get_width() // 2,
+                                         rect.centery - letter.get_height() // 2))
             else:
-                rc = RARITY_COLORS.get(item.rarity.value, th.PANEL_BG)
-                pygame.draw.rect(screen, (rc[0] // 3, rc[1] // 3, rc[2] // 3), rect)
-                pygame.draw.rect(screen, rc, rect, 2)
-            icon_key = _icon_key_for(item)
-            icon = self._sprites.get(icon_key) if icon_key else None
-            if icon is not None:
-                pad = max(4, rect.w // 8)
-                icon_scaled = pygame.transform.smoothscale(
-                    icon, (rect.w - pad * 2, rect.h - pad * 2),
-                )
-                screen.blit(icon_scaled, (rect.x + pad, rect.y + pad))
-            else:
-                letter = th.Fonts.body_bold.render(item.name[0], True, th.TEXT)
-                screen.blit(letter, (rect.centerx - letter.get_width() // 2,
-                                     rect.centery - letter.get_height() // 2))
+                frame_key = f"slot_{item.rarity.value}"
+                if frame_key in self._sprites:
+                    framed = pygame.transform.smoothscale(
+                        self._sprites[frame_key], (rect.w, rect.h),
+                    )
+                    screen.blit(framed, rect.topleft)
+                else:
+                    rc = RARITY_COLORS.get(item.rarity.value, th.PANEL_BG)
+                    pygame.draw.rect(screen, (rc[0] // 3, rc[1] // 3, rc[2] // 3), rect)
+                    pygame.draw.rect(screen, rc, rect, 2)
+                icon_key = _icon_key_for(item)
+                icon = self._sprites.get(icon_key) if icon_key else None
+                if icon is not None:
+                    pad = max(4, rect.w // 8)
+                    icon_scaled = pygame.transform.smoothscale(
+                        icon, (rect.w - pad * 2, rect.h - pad * 2),
+                    )
+                    screen.blit(icon_scaled, (rect.x + pad, rect.y + pad))
+                else:
+                    letter = th.Fonts.body_bold.render(item.name[0], True, th.TEXT)
+                    screen.blit(letter, (rect.centerx - letter.get_width() // 2,
+                                         rect.centery - letter.get_height() // 2))
             # Uses badge bottom-right
             if item.uses > 0:
                 badge_text = str(item.uses)
@@ -1343,8 +1439,9 @@ class BattleRenderer:
                 pygame.draw.rect(screen, th.ACCENT_PINK, br, 1)
                 screen.blit(badge, (br.x + 2, br.y))
         else:
-            pygame.draw.rect(screen, th.PANEL_BG_DARK, rect)
-            pygame.draw.rect(screen, th.PANEL_BORDER_DIM, rect, 1)
+            if not self.layout.bestui:
+                pygame.draw.rect(screen, th.PANEL_BG_DARK, rect)
+                pygame.draw.rect(screen, th.PANEL_BORDER_DIM, rect, 1)
 
         # Hotkey badge top-left
         if hotkey:
@@ -1448,7 +1545,9 @@ class BattleRenderer:
         own_grid: BattleGrid,
         awaiting_target: bool,
         selected_item,
+        enemy_remaining: int = 0,
     ) -> None:
+<<<<<<< HEAD
         # Each segment is its own panel. Buttons are flat-color rectangles.
         # COMMAND
         cmd = th.draw_panel(screen, self.layout.command_panel, title="COMMAND",
@@ -1463,18 +1562,34 @@ class BattleRenderer:
                      else th.ACCENT_CYAN)
         sel_surf = th.Fonts.big.render(sel_txt, True, sel_color)
         screen.blit(sel_surf, (cmd.x + 8, cmd.y + 22))
+=======
+>>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
 
-        # HEALTH
-        hp = th.draw_panel(screen, self.layout.health_panel, title="HEALTH",
-                           accent=th.HEALTH_RED, icon="♥")
-        intact, total = self._count_health(own_grid)
-        self._draw_heart_row(screen, hp, intact, total)
+        if self.layout.bestui:
+            # Ships remaining in place of health / shields.
+            own_rem = own_grid.ships_remaining() if own_grid else 0
+            hp = th.draw_panel(screen, self.layout.health_panel, title="ENEMY",
+                               accent=th.ACCENT_PINK)
+            e_surf = th.Fonts.big.render(str(enemy_remaining), True, th.ACCENT_PINK)
+            screen.blit(e_surf, (hp.centerx - e_surf.get_width() // 2,
+                                 hp.centery - e_surf.get_height() // 2))
+            sh = th.draw_panel(screen, self.layout.shields_panel, title="YOURS",
+                               accent=th.ACCENT_CYAN)
+            y_surf = th.Fonts.big.render(str(own_rem), True, th.ACCENT_CYAN)
+            screen.blit(y_surf, (sh.centerx - y_surf.get_width() // 2,
+                                 sh.centery - y_surf.get_height() // 2))
+        else:
+            # HEALTH
+            hp = th.draw_panel(screen, self.layout.health_panel, title="HEALTH",
+                               accent=th.HEALTH_RED, icon="♥")
+            intact, total = self._count_health(own_grid)
+            self._draw_heart_row(screen, hp, intact, total)
 
-        # SHIELDS
-        sh = th.draw_panel(screen, self.layout.shields_panel, title="SHIELDS",
-                           accent=th.SHIELD_BLUE, icon="◈")
-        shields = self._count_shields(own_grid)
-        self._draw_shield_row(screen, sh, shields)
+            # SHIELDS
+            sh = th.draw_panel(screen, self.layout.shields_panel, title="SHIELDS",
+                               accent=th.SHIELD_BLUE, icon="◈")
+            shields = self._count_shields(own_grid)
+            self._draw_shield_row(screen, sh, shields)
 
         # STATUS
         st = th.draw_panel(screen, self.layout.status_panel, title="STATUS",
@@ -1495,10 +1610,8 @@ class BattleRenderer:
         self._button_rects["end_turn"] = self.layout.button_end_turn
         self._draw_button(screen, self.layout.button_powerup, "POWER-UP", "⚡", th.ACCENT_GOLD)
         self._button_rects["powerup"] = self.layout.button_powerup
-        self._draw_button(screen, self.layout.button_retreat, "RETREAT", "≪", th.ACCENT_CYAN)
+        self._draw_button(screen, self.layout.button_retreat, "SURRENDER", "⚑", th.ACCENT_CYAN)
         self._button_rects["retreat"] = self.layout.button_retreat
-        self._draw_button(screen, self.layout.button_options, "OPTIONS", "⚙", th.TEXT_DIM)
-        self._button_rects["options"] = self.layout.button_options
 
     def _draw_heart_row(self, screen, rect, intact: int, total: int) -> None:
         if total <= 0:
@@ -1570,6 +1683,10 @@ class BattleRenderer:
     # ------------------------------------------------------------------
 
     def _draw_background(self, screen: pygame.Surface, key: str | None = None) -> None:
+        # bestui mode: photo backdrop for battle/placement; menu_bg for other screens.
+        if key is None and self.layout.bestui and "bestui_bg" in self._sprites:
+            screen.blit(self._sprites["bestui_bg"], (0, 0))
+            return
         # IRL mode: photo backdrop fills the window unless a specific
         # non-battle background was requested (game over / shop screens).
         if key is None and "irl_bg" in self._sprites:
@@ -1855,14 +1972,47 @@ class BattleRenderer:
         self._draw_background(screen)
 
         irl = self.layout.irl
-        if irl is not None:
+        if self.layout.bestui:
+            own_cs = self.layout.own_cell_size or self.layout.cell_size
+            # Own fleet grid in "Your Battlefield" — no chrome, correct cell size.
+            self._draw_grid_panel(
+                screen, self.layout.own_panel, self.layout.own_origin,
+                "PLACE YOUR SHIPS", th.ACCENT_PINK, grid, tracking=False,
+                chrome=False, labels=True, cell_size_override=own_cs,
+            )
+            if current_ship_idx is not None and cursor_pos is not None:
+                self._draw_ship_preview(
+                    screen, self.layout.own_origin, cursor_pos,
+                    templates[current_ship_idx], horizontal, grid,
+                    cell_size=own_cs,
+                )
+            # Shipyard selector in the "Player Icon" / turn_panel region.
+            self._draw_shipyard(screen, self.layout.turn_panel,
+                                templates, current_ship_idx, ships_placed)
+            # Instructions overlaid on the "Main Battlefield" (big empty screen).
+            self._draw_placement_instructions(screen, self.layout.enemy_panel,
+                                              horizontal, ships_placed, templates)
+            # Compact controls hint in the weapons/command area.
+            self._draw_placement_bar(screen, current_ship_idx, horizontal, templates, ships_placed)
+
+        elif irl is not None:
             # Local board with optional ship-preview ghost, warped together.
             preview = None
             if current_ship_idx is not None and cursor_pos is not None:
                 preview = (templates[current_ship_idx], cursor_pos, horizontal)
             self._draw_local_board_irl(screen, grid, ship_preview=preview)
+            # Roster
+            roster_rect = pygame.Rect(
+                self.layout.turn_panel.x, self.layout.turn_panel.y,
+                self.layout.turn_panel.w,
+                self.layout.log_panel.bottom - self.layout.turn_panel.y,
+            )
+            self._draw_placement_roster(screen, roster_rect,
+                                        templates, current_ship_idx, ships_placed)
+            self._draw_placement_bar(screen, current_ship_idx, horizontal, templates, ships_placed)
+
         else:
-            # Use the own grid panel position; ignore the enemy panel for placement.
+            # Standard layout — two-grid split.
             self._draw_grid_panel(
                 screen, self.layout.own_panel, self.layout.own_origin,
                 "PLACE YOUR SHIPS", th.ACCENT_PINK, grid, tracking=False,
@@ -1872,35 +2022,105 @@ class BattleRenderer:
                     screen, self.layout.own_origin, cursor_pos,
                     templates[current_ship_idx], horizontal, grid,
                 )
+            roster_rect = pygame.Rect(
+                self.layout.turn_panel.x, self.layout.turn_panel.y,
+                self.layout.turn_panel.w,
+                self.layout.log_panel.bottom - self.layout.turn_panel.y,
+            )
+            self._draw_placement_roster(screen, roster_rect,
+                                        templates, current_ship_idx, ships_placed)
+            self._draw_placement_bar(screen, current_ship_idx, horizontal, templates, ships_placed)
 
-        # Roster panel — reuse the inventory panel area for the ship list.
-        roster_rect = pygame.Rect(
-            self.layout.turn_panel.x, self.layout.turn_panel.y,
-            self.layout.turn_panel.w,
-            self.layout.log_panel.bottom - self.layout.turn_panel.y,
-        )
-        inner = th.draw_panel(screen, roster_rect, title="SHIP ROSTER", accent=th.ACCENT_PINK)
-        pad = 10
+        pygame.display.flip()
+
+    def _draw_shipyard(
+        self,
+        screen: pygame.Surface,
+        rect: pygame.Rect,
+        templates: list,
+        current_ship_idx: int | None,
+        ships_placed: list[str],
+    ) -> None:
+        """Compact ship-selector for the bestui 'Player Icon' / turn_panel region."""
+        inner = th.draw_panel(screen, rect, title="SHIPYARD", accent=th.ACCENT_PINK)
+        pad = 5
         x = inner.x + pad
         y = inner.y + pad
+        line_h = max(13, (inner.h - pad * 2) // max(1, len(templates)))
+        for i, tmpl in enumerate(templates):
+            placed = tmpl.ship_id in ships_placed
+            selected = (i == current_ship_idx)
+            if placed:
+                color = th.TEXT_MUTED
+                prefix = "✓"
+            elif selected:
+                color = th.ACCENT_PINK
+                prefix = f"[{i + 1}]"
+            else:
+                color = th.TEXT
+                prefix = f"[{i + 1}]"
+            label = f"{prefix} {tmpl.name[:8].upper()}"
+            screen.blit(th.Fonts.mono_small.render(label, True, color), (x, y))
+            y += line_h
+
+    def _draw_placement_roster(
+        self,
+        screen: pygame.Surface,
+        rect: pygame.Rect,
+        templates: list,
+        current_ship_idx: int | None,
+        ships_placed: list[str],
+    ) -> None:
+        inner = th.draw_panel(screen, rect, title="SHIP ROSTER", accent=th.ACCENT_PINK)
+        pad = 8
+        x = inner.x + pad
+        y = inner.y + pad
+        seg_w = max(8, min(14, (inner.w - pad * 2) // 5 - 2))
         for i, tmpl in enumerate(templates):
             placed = tmpl.ship_id in ships_placed
             selected = (i == current_ship_idx)
             color = th.ACCENT_PINK if selected else (th.TEXT_DIM if placed else th.TEXT)
             prefix = "[x]" if placed else f"[{i + 1}]"
             label = f"{prefix} {tmpl.name.upper()} ({tmpl.length})"
-            screen.blit(th.Fonts.body_bold.render(label, True, color), (x, y))
+            screen.blit(th.Fonts.mono_small.render(label, True, color), (x, y))
+            y += 14
             for s in range(tmpl.length):
-                r = pygame.Rect(x + s * 16, y + 16, 14, 8)
+                r = pygame.Rect(x + s * (seg_w + 2), y, seg_w, 7)
                 seg_color = th.PANEL_BORDER if placed else tuple(tmpl.color)
                 pygame.draw.rect(screen, seg_color, r)
                 pygame.draw.rect(screen, th.PANEL_BORDER, r, 1)
-            y += 38
+            y += 18
 
-        # Instructions in bottom bar
-        self._draw_placement_bar(screen, current_ship_idx, horizontal, templates, ships_placed)
+    def _draw_placement_instructions(
+        self,
+        screen: pygame.Surface,
+        rect: pygame.Rect,
+        horizontal: bool,
+        ships_placed: list[str],
+        templates: list,
+    ) -> None:
+        inner = th.draw_panel(screen, rect, title="FLEET DEPLOYMENT", accent=th.ACCENT_CYAN)
+        pad = 14
+        progress = f"{len(ships_placed)} / {len(templates)} PLACED"
+        prog_surf = th.Fonts.big.render(progress, True, th.ACCENT_PINK)
+        screen.blit(prog_surf, (inner.centerx - prog_surf.get_width() // 2, inner.y + pad))
 
-        pygame.display.flip()
+        orient = "HORIZONTAL" if horizontal else "VERTICAL"
+        lines = [
+            ("1-5", "select ship"),
+            ("R / RMB", "rotate"),
+            ("LMB grid", "place ship"),
+            ("ESC", "quit"),
+            (f"ORIENT:", orient),
+        ]
+        lx = inner.x + pad
+        ly = inner.y + pad + prog_surf.get_height() + 12
+        for key, desc in lines:
+            k = th.Fonts.body_bold.render(key, True, th.ACCENT_CYAN)
+            d = th.Fonts.body.render(desc, True, th.TEXT_DIM)
+            screen.blit(k, (lx, ly))
+            screen.blit(d, (lx + k.get_width() + 8, ly))
+            ly += max(k.get_height(), d.get_height()) + 6
 
     def _draw_placement_bar(self, screen, current_ship_idx, horizontal, templates, placed) -> None:
         bar = self.layout.bottom_bar
@@ -1919,9 +2139,10 @@ class BattleRenderer:
         psurf = th.Fonts.body_bold.render(progress, True, th.ACCENT_PINK)
         screen.blit(psurf, (inner.right - psurf.get_width() - pad, inner.centery - psurf.get_height() // 2))
 
-    def _draw_ship_preview(self, screen, origin, cursor_pos, template, horizontal, grid) -> None:
+    def _draw_ship_preview(self, screen, origin, cursor_pos, template, horizontal, grid,
+                           cell_size: int | None = None) -> None:
         ox, oy = origin
-        cs = self.layout.cell_size
+        cs = cell_size if cell_size is not None else self.layout.cell_size
         gx, gy = cursor_pos
         valid = grid.can_place_ship(template, gx, gy, horizontal)
         for i in range(template.length):

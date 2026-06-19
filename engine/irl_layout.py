@@ -24,7 +24,7 @@ from PIL import Image
 
 # Toggle the photo backdrop on/off. When False, layout falls back to the
 # original sci-fi command deck rendering.
-ENABLED = True
+ENABLED = False
 
 
 # Path to the backdrop, plus its native dimensions.
