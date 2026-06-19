@@ -311,6 +311,7 @@ class ShipRevealed(Event):
 
 @register_event
 @dataclass
+<<<<<<< HEAD
 class CannonballFired(Event):
     """A ship fired its cannon. Broadcast to all clients so every
     peer can animate the arc. The trajectory is fully specified so
@@ -343,6 +344,8 @@ class CannonballLanded(Event):
 
 @register_event
 @dataclass
+=======
+>>>>>>> e9eab24 (nuts lobby)
 class ShipMoved(Event):
     """Open-ocean lobby — server broadcasts each ship's authoritative
     pose every physics tick (or every Nth tick for bandwidth).
@@ -358,7 +361,10 @@ class ShipMoved(Event):
     angle: float = 0.0
     speed: float = 0.0
     target: float = 0.0
+<<<<<<< HEAD
     reload_remaining: float = 0.0
+=======
+>>>>>>> e9eab24 (nuts lobby)
 
 
 @register_event

@@ -81,6 +81,7 @@ class ShipPhysics:
     """
     speed: float = 0.0          # current signed speed (units/sec)
     target: float = 0.0         # desired signed speed
+<<<<<<< HEAD
     max_forward: float = 10.0
     max_reverse: float = -3.0
     accel: float = 7.0
@@ -95,6 +96,11 @@ class CannonReady:
     """
     reload_remaining: float = 0.0
     RELOAD_SECS: float = 2.5
+=======
+    max_forward: float = 8.0
+    max_reverse: float = -2.5
+    accel: float = 5.0
+>>>>>>> e9eab24 (nuts lobby)
 
 
 @dataclass

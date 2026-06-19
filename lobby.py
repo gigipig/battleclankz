@@ -32,11 +32,19 @@ from typing import Optional
 import pygame
 
 from engine import data_loader
+<<<<<<< HEAD
 from engine.actions import FireCannonAction, SetThrottleAction, TurnShipAction
 from engine.audio import load_all_audio
 from engine.battle_renderer import BattleRenderer
 from engine.client import Client
 from engine.events import CannonballFired, ShipMoved
+=======
+from engine.actions import SetThrottleAction, TurnShipAction
+from engine.audio import load_all_audio
+from engine.battle_renderer import BattleRenderer
+from engine.client import Client
+from engine.events import ShipMoved
+>>>>>>> e9eab24 (nuts lobby)
 from engine.grid import (
     BattleGrid, load_ship_templates, starting_roster,
 )
@@ -47,8 +55,12 @@ from engine.server import Server
 from engine.transport import TCPConnection, make_local_pair
 
 from entities.components import (
+<<<<<<< HEAD
     CannonReady, Fleet, FleetRoster, Heading, Name, Player,
     SeaPosition, ShipPhysics,
+=======
+    Fleet, FleetRoster, Heading, Name, Player, SeaPosition, ShipPhysics,
+>>>>>>> e9eab24 (nuts lobby)
 )
 
 from network import protocol
@@ -94,7 +106,10 @@ def _spawn_lobby_ship(world, eid: int, name: str, templates,
     world.add_component(eid, Name(name=name))
     world.add_component(eid, Fleet(grid=BattleGrid()))
     world.add_component(eid, FleetRoster(ships=starting_roster(templates)))
+<<<<<<< HEAD
     world.add_component(eid, CannonReady())
+=======
+>>>>>>> e9eab24 (nuts lobby)
     # Spawn position: random angle on a small ring near the origin.
     rng = random.Random(eid * 17 + 3)
     theta = rng.uniform(0, 6.28)
@@ -108,7 +123,10 @@ def _spawn_lobby_ship(world, eid: int, name: str, templates,
     if include_inventory:
         world.add_component(eid, Inventory())
         world.add_component(eid, Currency())
+<<<<<<< HEAD
         world.add_component(eid, CannonReady())  # local player's reload HUD
+=======
+>>>>>>> e9eab24 (nuts lobby)
 
 
 def _build_server(my_name: str, opp_name: str, templates,
@@ -195,6 +213,7 @@ def _draw_wait_screen(renderer: BattleRenderer, screen: pygame.Surface,
 # ---------------------------------------------------------------------------
 
 def _handle_lobby_input(events: list[pygame.event.Event],
+<<<<<<< HEAD
                         keys) -> tuple[int, float, bool]:
     """Drain pygame events + held-key state for the lobby.
 
@@ -206,10 +225,27 @@ def _handle_lobby_input(events: list[pygame.event.Event],
     Turning is based on *held* key state so the ship rotates smoothly
     the entire time a key is down. Throttle likewise.
     """
+=======
+                        keys, prev_throttle: float) -> tuple[
+                            int, float, bool]:
+    """Drain pygame events + held-key state for the lobby.
+
+    Returns ``(turn_dir, new_throttle, quit)``:
+      * turn_dir   — sum of -1 (A pressed this frame) + +1 (D pressed)
+      * new_throttle — desired target speed sign: +1 / 0 / -1 from
+        held W/S; 0 when neither is held (drift stop).
+      * quit       — Escape or QUIT seen.
+
+    The caller compares ``new_throttle`` to ``prev_throttle`` and only
+    sends ``SetThrottleAction`` on change — so we don't spam the wire.
+    """
+    turn_dir = 0
+>>>>>>> e9eab24 (nuts lobby)
     quit_flag = False
     for ev in events:
         if ev.type == pygame.QUIT:
             quit_flag = True
+<<<<<<< HEAD
         elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
             quit_flag = True
 
@@ -221,6 +257,15 @@ def _handle_lobby_input(events: list[pygame.event.Event],
         turn_dir = 1
     else:
         turn_dir = 0
+=======
+        elif ev.type == pygame.KEYDOWN:
+            if ev.key == pygame.K_ESCAPE:
+                quit_flag = True
+            elif ev.key in (pygame.K_a, pygame.K_LEFT):
+                turn_dir -= 1
+            elif ev.key in (pygame.K_d, pygame.K_RIGHT):
+                turn_dir += 1
+>>>>>>> e9eab24 (nuts lobby)
 
     fwd = keys[pygame.K_w] or keys[pygame.K_UP]
     rev = keys[pygame.K_s] or keys[pygame.K_DOWN]
@@ -239,6 +284,7 @@ def _handle_lobby_input(events: list[pygame.event.Event],
 
 def _physics_and_broadcast(server: Server, dt: float,
                            tick_count: int) -> None:
+<<<<<<< HEAD
     """Server-only — advance ships + cannonballs, broadcast changes."""
     moved_eids, landed_events = step_world(server.engine.world, dt)
 
@@ -246,19 +292,36 @@ def _physics_and_broadcast(server: Server, dt: float,
     for ev in landed_events:
         server.broadcast_event(ev)
 
+=======
+    """Server-only — advance ships and broadcast positions every N ticks.
+
+    Always emits ``ShipMoved`` for moved ships every Nth tick. (Could
+    also emit on heading/throttle changes mid-tick, but every-N is a
+    fine constant-bandwidth baseline.)
+    """
+    moved_eids = step_world(server.engine.world, dt)
+    if not moved_eids:
+        return
+>>>>>>> e9eab24 (nuts lobby)
     if tick_count % BROADCAST_EVERY_N_TICKS != 0:
         return
     for eid in moved_eids:
         pos = server.engine.world.get_component(eid, SeaPosition)
         heading = server.engine.world.get_component(eid, Heading)
         phys = server.engine.world.get_component(eid, ShipPhysics)
+<<<<<<< HEAD
         cannon = server.engine.world.get_component(eid, CannonReady)
+=======
+>>>>>>> e9eab24 (nuts lobby)
         if pos is None or heading is None or phys is None:
             continue
         server.broadcast_event(ShipMoved(
             entity_id=eid, x=pos.x, y=pos.y,
             angle=heading.angle, speed=phys.speed, target=phys.target,
+<<<<<<< HEAD
             reload_remaining=cannon.reload_remaining if cannon else 0.0,
+=======
+>>>>>>> e9eab24 (nuts lobby)
         ))
 
 
@@ -387,6 +450,7 @@ def _run_main_loop(server: Optional[Server], client: Client,
     tick_count = 0
     last_throttle = 0.0
 
+<<<<<<< HEAD
     # Client-side cannonball tracker: list of dicts matching the
     # server's ball dicts, advanced each frame for smooth animation.
     # Populated by the CannonballFired bus subscriber below.
@@ -420,16 +484,25 @@ def _run_main_loop(server: Optional[Server], client: Client,
     client.view.bus.on(_CBFired, _on_cannonball_fired)
     client.view.bus.on(_CBLanded, _on_cannonball_landed)
 
+=======
+>>>>>>> e9eab24 (nuts lobby)
     while True:
         frame_dt = clock.tick(60) / 1000.0
         events = pygame.event.get()
         keys = pygame.key.get_pressed()
 
+<<<<<<< HEAD
         turn_dir, throttle_val, want_quit = _handle_lobby_input(events, keys)
+=======
+        turn_dir, throttle_val, want_quit = _handle_lobby_input(
+            events, keys, last_throttle,
+        )
+>>>>>>> e9eab24 (nuts lobby)
         if want_quit:
             client.close()
             return 0
 
+<<<<<<< HEAD
         # Spacebar fires the cannon.
         for ev in events:
             if ev.type == pygame.KEYDOWN and ev.key == pygame.K_SPACE:
@@ -450,6 +523,14 @@ def _run_main_loop(server: Optional[Server], client: Client,
             _p = client.view.world.get_component(local_id, ShipPhysics)
             if _h is not None and _p is not None:
                 apply_turn(_h, _p, turn_dir, frame_dt)
+=======
+        # Turn taps — one action per direction press this frame.
+        for _ in range(abs(turn_dir)):
+            client.send_action(TurnShipAction(
+                entity_id=local_id,
+                direction=1 if turn_dir > 0 else -1,
+            ))
+>>>>>>> e9eab24 (nuts lobby)
 
         # Throttle — only on change so the wire stays quiet.
         if throttle_val != last_throttle:
@@ -477,6 +558,7 @@ def _run_main_loop(server: Optional[Server], client: Client,
                 physics_accum -= DT
                 tick_count += 1
 
+<<<<<<< HEAD
         # Advance cannonball animations client-side (smooth 60 Hz).
         for ball in active_cannonballs:
             ball["elapsed"] = min(
@@ -490,6 +572,9 @@ def _run_main_loop(server: Optional[Server], client: Client,
             renderer, screen, client.view.world, local_id,
             active_cannonballs=active_cannonballs,
         )
+=======
+        render_lobby(renderer, screen, client.view.world, local_id)
+>>>>>>> e9eab24 (nuts lobby)
         pygame.display.flip()
 
 

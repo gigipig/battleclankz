@@ -1607,6 +1607,7 @@ class BattleRenderer:
         enemy_remaining: int = 0,
     ) -> None:
 <<<<<<< HEAD
+<<<<<<< HEAD
         # Each segment is its own panel. Buttons are flat-color rectangles.
         # COMMAND
         cmd = th.draw_panel(screen, self.layout.command_panel, title="COMMAND",
@@ -1624,6 +1625,8 @@ class BattleRenderer:
 =======
 >>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
 
+=======
+>>>>>>> e9eab24 (nuts lobby)
         if self.layout.bestui:
             # Minimal neon buttons only — ship counts are shown in npc_panel.
             self._button_rects = {}

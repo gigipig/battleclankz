@@ -24,7 +24,11 @@ from engine import theme as th
 from engine.sea import SHIP_RADIUS, WORLD_RADIUS
 
 from entities.components import (
+<<<<<<< HEAD
     CannonReady, FleetRoster, Heading, Name, SeaPosition, ShipPhysics,
+=======
+    FleetRoster, Heading, Name, SeaPosition, ShipPhysics,
+>>>>>>> e9eab24 (nuts lobby)
 )
 
 
@@ -32,8 +36,12 @@ from entities.components import (
 TILE_PX = 36
 
 
+<<<<<<< HEAD
 def render_lobby(renderer, screen: pygame.Surface, world, local_id: int,
                  active_cannonballs: list | None = None) -> None:
+=======
+def render_lobby(renderer, screen: pygame.Surface, world, local_id: int) -> None:
+>>>>>>> e9eab24 (nuts lobby)
     """Draw the open-ocean lobby. ``renderer`` is a ``BattleRenderer`` —
     we borrow its sprite cache + theme registry."""
     win_w, win_h = screen.get_size()
@@ -104,11 +112,15 @@ def render_lobby(renderer, screen: pygame.Surface, world, local_id: int,
         is_local = (eid == local_id)
         _draw_ship(screen, world, eid, ssx, ssy, heading.angle, is_local)
 
+<<<<<<< HEAD
     # 6. Cannonballs.
     if active_cannonballs:
         _draw_cannonballs(screen, to_screen, active_cannonballs)
 
     # 7. HUD.
+=======
+    # 6. HUD.
+>>>>>>> e9eab24 (nuts lobby)
     _draw_hud(renderer, screen, world, local_id)
 
 
@@ -153,6 +165,7 @@ def _draw_ship(screen: pygame.Surface, world, eid: int,
         screen.blit(label, (lx, ly))
 
 
+<<<<<<< HEAD
 def _draw_cannonballs(screen: pygame.Surface, to_screen, balls: list) -> None:
     """Draw each in-flight cannonball as a shadow + arcing ball.
 
@@ -201,6 +214,12 @@ def _draw_hud(renderer, screen: pygame.Surface, world, local_id: int) -> None:
     phys = world.get_component(local_id, ShipPhysics)
     heading = world.get_component(local_id, Heading)
     cannon = world.get_component(local_id, CannonReady)
+=======
+def _draw_hud(renderer, screen: pygame.Surface, world, local_id: int) -> None:
+    """Top-left readout: speed, heading, online ships."""
+    phys = world.get_component(local_id, ShipPhysics)
+    heading = world.get_component(local_id, Heading)
+>>>>>>> e9eab24 (nuts lobby)
     online = sum(1 for _ in world.query(SeaPosition, Heading, ShipPhysics))
 
     lines: list[tuple[str, tuple[int, int, int]]] = []
@@ -211,6 +230,7 @@ def _draw_hud(renderer, screen: pygame.Surface, world, local_id: int) -> None:
         )
         lines.append((f"SPEED  {sign} {speed_pct:>3d}%", th.TEXT))
     if heading is not None:
+<<<<<<< HEAD
         deg = math.degrees(heading.angle) % 360
         lines.append((f"HEADING {deg:>5.0f}°", th.TEXT_DIM))
     if cannon is not None:
@@ -229,6 +249,15 @@ def _draw_hud(renderer, screen: pygame.Surface, world, local_id: int) -> None:
 
     pad = 12
     bg = pygame.Rect(pad, pad, 400, 22 * len(lines) + 12)
+=======
+        deg = (math.degrees(heading.angle)) % 360
+        lines.append((f"HEADING {deg:>5.0f}°", th.TEXT_DIM))
+    lines.append((f"SHIPS ONLINE  {online}", th.ACCENT_CYAN))
+    lines.append(("[W/S] throttle  [A/D] turn 45°  [Esc] quit", th.TEXT_MUTED))
+
+    pad = 12
+    bg = pygame.Rect(pad, pad, 360, 22 * len(lines) + 12)
+>>>>>>> e9eab24 (nuts lobby)
     surf = pygame.Surface(bg.size, pygame.SRCALPHA)
     surf.fill((*th.PANEL_BG_DARK, 200))
     screen.blit(surf, bg.topleft)

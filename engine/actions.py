@@ -786,6 +786,7 @@ class PlaceChestAction(Action):
 @register_action
 @dataclass
 class TurnShipAction(Action):
+<<<<<<< HEAD
     """Rotate the actor's heading continuously while A/D are held.
 
     ``direction`` is +1 (right/CW) or -1 (left/CCW). ``dt`` is the
@@ -798,6 +799,16 @@ class TurnShipAction(Action):
     """
     direction: int = 1   # +1 = right/CW, -1 = left/CCW
     dt: float = 0.033    # seconds (default ≈ 30 Hz tick)
+=======
+    """Snap the actor's heading by one 45° quantum (left = -1, right = +1)
+    and apply the 80%-speed-loss turn penalty.
+
+    Used in the open-ocean lobby. The penalty is the design hook that
+    makes "going straight" rewarding — accelerate slowly, but high max
+    speed pays off if you commit to a heading.
+    """
+    direction: int = 1  # +1 = right/CW, -1 = left/CCW
+>>>>>>> e9eab24 (nuts lobby)
 
     def execute(self, world: World, bus: EventBus) -> ActionResult:
         from engine.sea import apply_turn
@@ -809,14 +820,22 @@ class TurnShipAction(Action):
         phys = world.get_component(self.entity_id, ShipPhysics)
         if heading is None or phys is None:
             return ActionResult.failure("Entity isn't a sailing ship")
+<<<<<<< HEAD
         apply_turn(heading, phys, self.direction, self.dt)
         return ActionResult.success(
             "Turned.", angle=heading.angle, speed=phys.speed,
+=======
+        apply_turn(heading, phys, self.direction)
+        return ActionResult.success(
+            "Turned.",
+            angle=heading.angle, speed=phys.speed,
+>>>>>>> e9eab24 (nuts lobby)
         )
 
 
 @register_action
 @dataclass
+<<<<<<< HEAD
 class FireCannonAction(Action):
     """Fire the ship's cannon. Rejected while reloading (2.5 s).
 
@@ -878,6 +897,8 @@ class FireCannonAction(Action):
 
 @register_action
 @dataclass
+=======
+>>>>>>> e9eab24 (nuts lobby)
 class SetThrottleAction(Action):
     """Set the actor's target speed (signed: + forward, - reverse, 0 drift).
 

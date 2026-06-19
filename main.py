@@ -360,6 +360,7 @@ def handle_placement(
 # ---------------------------------------------------------------------------
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 from engine.input import handle_battle_input  # re-export for tests/back-compat
 =======
 def handle_battle_input(
@@ -448,6 +449,9 @@ def handle_battle_input(
 
     return shot, own_click, key_action
 >>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
+=======
+from engine.input import handle_battle_input  # re-export for tests/back-compat
+>>>>>>> e9eab24 (nuts lobby)
 
 
 # ---------------------------------------------------------------------------
@@ -748,14 +752,20 @@ def main() -> None:
                 if key_action == "quit":
                     raise SystemExit()
 
+                if key_action == "quit":
+                    raise SystemExit()
+
                 # New action-bar buttons
                 if key_action == "btn_end_turn":
                     # Manual end-turn: forfeit the rest of the turn.
+<<<<<<< HEAD
 =======
 
                 # New action-bar buttons
                 if key_action == "btn_end_turn":
 >>>>>>> bb03a57 (ui: bestui2.png region layout + remove command console)
+=======
+>>>>>>> e9eab24 (nuts lobby)
                     # EndTurnAction is purely a "pass" signal; doesn't
                     # mutate world state. Apply on view to log it,
                     # then manually flip turn (no TurnChanged event
